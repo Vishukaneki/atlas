@@ -1,0 +1,4 @@
+./dir.go
+./lex.go
+./migrate.go
+./lex_test.go

@@ -1,0 +1,4 @@
+./dev.go
+./diff.go
+./plan.go
+./sqlx.go

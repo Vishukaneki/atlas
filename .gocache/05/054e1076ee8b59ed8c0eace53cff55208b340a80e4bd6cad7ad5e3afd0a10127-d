@@ -1,0 +1,16 @@
+# test log
+getenv TMPDIR
+open /var/folders/0p/r10bzhqn6xg4_y_1w6qyhs540000gn/T/lock.lock
+open /var/folders/0p/r10bzhqn6xg4_y_1w6qyhs540000gn/T/lock.lock
+getenv TMPDIR
+open /var/folders/0p/r10bzhqn6xg4_y_1w6qyhs540000gn/T/lock.lock
+getenv TMPDIR
+open /var/folders/0p/r10bzhqn6xg4_y_1w6qyhs540000gn/T/lock.lock
+open /var/folders/0p/r10bzhqn6xg4_y_1w6qyhs540000gn/T/lock.lock
+getenv HOME
+open /Users/mac/Library/Caches/lock.lock
+getenv TMPDIR
+open /var/folders/0p/r10bzhqn6xg4_y_1w6qyhs540000gn/T/lock.lock
+getenv TMPDIR
+open /var/folders/0p/r10bzhqn6xg4_y_1w6qyhs540000gn/T/another.lock
+open /var/folders/0p/r10bzhqn6xg4_y_1w6qyhs540000gn/T/another.lock

@@ -1,0 +1,6 @@
+./convert.go
+./diff.go
+./driver.go
+./inspect.go
+./migrate.go
+./sqlspec.go

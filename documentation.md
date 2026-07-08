@@ -1,0 +1,727 @@
+# Postgres Driver View Support Documentation
+
+This document explains the production-grade view support added to the Postgres driver path. It focuses on how views move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
+
+The current implemented scope is ordinary Postgres views. Functions, triggers, extensions, domains beyond the existing type support, and richer sequence handling are separate follow-up areas.
+
+## Scope
+
+Implemented:
+
+- First-class schema changes for views:
+  - `schema.AddView`
+  - `schema.DropView`
+  - `schema.ModifyView`
+  - `schema.RenameView`
+- Postgres inspection of ordinary views.
+- Postgres inspection of view columns.
+- Postgres inspection and SQLSpec support for native view options:
+  - `security_barrier`
+  - `security_invoker`
+  - `check_option`
+- Generic diff support for adding, dropping, and modifying views.
+- Generic sorting support for declared view dependencies.
+- Postgres migration planning for creating, dropping, replacing, and renaming views.
+- SQLSpec/HCL support for `view` blocks.
+- Dev database normalization support for creating views in dev schemas.
+- Exclusion support for views.
+- Tests for inspect, diff, migration planning, and SQLSpec round trips.
+
+Not implemented in this pass:
+
+- Materialized views.
+- Dependency graph extraction from the database.
+- View ownership, grants, and privileges.
+- Functions.
+- Triggers.
+- Extensions as first-class `schema.Object` structs.
+- General sequence diffing beyond the existing identity/serial-related paths.
+
+## Data Model
+
+Atlas already had a `schema.View` type in `sql/schema/schema.go`.
+
+The view model is:
+
+```go
+type View struct {
+    Name    string
+    Schema  *Schema
+    Def     string
+    Columns []*Column
+    Attrs   []Attr
+    Deps    []Object
+}
+```
+
+The added work makes this existing model participate in the same lifecycle as tables.
+
+Important helpers:
+
+- `schema.NewView(name, def)` creates a view.
+- `(*schema.View).SetSchema(s)` assigns the parent schema.
+- `(*schema.View).SetComment(c)` stores a `schema.Comment`.
+- `(*schema.View).AddAttrs(attrs...)` attaches view-specific attributes.
+- `(*schema.View).AddColumns(columns...)` attaches inspected view columns.
+- `(*schema.View).AddDeps(objects...)` records dependencies.
+- `(*schema.Schema).AddViews(views...)` attaches views to a schema.
+- `(*schema.Schema).View(name)` finds a view by name.
+
+## Inspect Flow
+
+Inspection is the path from a live Postgres database into Atlas's `schema.Realm` or `schema.Schema`.
+
+The relevant files are:
+
+- `sql/schema/inspect.go`
+- `sql/internal/sqlx/sqlx.go`
+- `sql/postgres/inspect.go`
+- `sql/postgres/inspect_test.go`
+
+### Inspect Mode
+
+Views are controlled by `schema.InspectViews`.
+
+Default inspection mode is computed by `sqlx.ModeInspectSchema` and `sqlx.ModeInspectRealm`. When inspect options are nil or empty, Atlas uses a broad default mode that includes views:
+
+```go
+schema.InspectSchemas |
+schema.InspectTables |
+schema.InspectViews |
+schema.InspectFuncs |
+...
+```
+
+That means calls like these should include views:
+
+```go
+drv.InspectSchema(ctx, "public", nil)
+drv.InspectRealm(ctx, nil)
+```
+
+Views are skipped only when a caller narrows the mode explicitly:
+
+```go
+drv.InspectSchema(ctx, "public", &schema.InspectOptions{
+    Mode: schema.InspectTables,
+})
+```
+
+In that example, only tables are requested, so views are not queried.
+
+### InspectSchema
+
+`sql/postgres/inspect.go` wires views into schema inspection:
+
+```go
+if mode.Is(schema.InspectViews) {
+    if err := i.views(ctx, r); err != nil {
+        return nil, err
+    }
+}
+```
+
+This runs after schema discovery and table inspection. It receives a realm containing the target schema, then fills `Schema.Views`.
+
+### InspectRealm
+
+Realm inspection uses the same view query, but across all selected schemas:
+
+```go
+if mode.Is(schema.InspectViews) {
+    if err := i.views(ctx, r); err != nil {
+        return nil, err
+    }
+}
+```
+
+### Query
+
+The Postgres view query is `viewsQuery` in `sql/postgres/inspect.go`.
+
+It reads from Postgres catalogs and returns:
+
+- schema name
+- view name
+- normalized view definition from `pg_get_viewdef`
+- optional comment
+- optional `reloptions`
+
+The query currently targets ordinary views with:
+
+```sql
+c.relkind = 'v'
+```
+
+That intentionally excludes materialized views, which use `relkind = 'm'`.
+
+The query also excludes extension-owned views by checking `pg_depend`, matching the existing Atlas pattern for avoiding objects managed by extensions.
+
+After views are loaded, Atlas queries `information_schema.columns`/`pg_attribute` for the view names and populates `View.Columns` using the same type parsing path used for table columns.
+
+### Conversion
+
+Rows are converted like this:
+
+```go
+v := schema.NewView(name, def)
+s.AddViews(v)
+if comment.Valid {
+    v.SetComment(comment.String)
+}
+if options.Valid {
+    v.AddAttrs(&postgres.ViewOptions{...})
+}
+```
+
+The result is a populated `schema.View` under the correct `schema.Schema`, including definition, comment, view options, and column metadata.
+
+## Diff Flow
+
+Diffing compares desired and current schemas and returns `schema.Change` values.
+
+Relevant files:
+
+- `sql/schema/migrate.go`
+- `sql/internal/sqlx/diff.go`
+- `sql/postgres/diff_test.go`
+
+### Change Types
+
+The generic schema change model now has:
+
+```go
+type AddView struct {
+    V *View
+}
+
+type DropView struct {
+    V *View
+}
+
+type ModifyView struct {
+    From *View
+    To   *View
+}
+
+type RenameView struct {
+    From *View
+    To   *View
+}
+```
+
+These are first-class `schema.Change` implementations.
+
+### Schema Diff
+
+`sql/internal/sqlx/diff.go` compares `Schema.Views` alongside `Schema.Tables`.
+
+Behavior:
+
+- View exists only in desired schema: emit `schema.AddView`.
+- View exists only in current schema: emit `schema.DropView`.
+- View exists in both and definition changed: emit `schema.ModifyView`.
+- View exists in both and attributes changed: emit `schema.ModifyView`.
+- View exists in both and definition is equivalent: emit no change.
+
+The definition comparison uses `BodyDefChanged`, which is the same style of body comparison used for database objects where whitespace and formatting can vary.
+
+Current view diff does not yet detect renames automatically. `RenameView` exists so a caller can plan it explicitly, but the generic diff currently treats rename as drop plus add.
+
+### Add View Helper
+
+Creating a new schema also emits view creation changes:
+
+```go
+func addViewChange(v *schema.View) []schema.Change {
+    return []schema.Change{&schema.AddView{V: v}}
+}
+```
+
+This keeps new schemas, dev normalization, and regular schema diffs aligned.
+
+## Migration Planning Flow
+
+Migration planning converts `schema.Change` values into executable SQL statements.
+
+Relevant files:
+
+- `sql/internal/sqlx/plan.go`
+- `sql/postgres/migrate.go`
+- `sql/postgres/migrate_test.go`
+
+### Scope Checks
+
+`sql/internal/sqlx/plan.go` now recognizes:
+
+- `schema.AddView`
+- `schema.ModifyView`
+- `schema.DropView`
+
+This matters for checks that determine whether a planned migration is in scope for the requested schema.
+
+### Postgres State Planner
+
+`sql/postgres/migrate.go` handles view changes in `state.plan`:
+
+```go
+case *schema.AddView:
+    s.addView(c)
+case *schema.ModifyView:
+    s.modifyView(c)
+case *schema.RenameView:
+    s.renameView(c)
+case *schema.DropView:
+    s.dropView(c)
+```
+
+### Generated SQL
+
+Create:
+
+```sql
+CREATE VIEW "public"."active_users" AS SELECT * FROM users WHERE active
+```
+
+Drop:
+
+```sql
+DROP VIEW "public"."active_users"
+```
+
+Modify:
+
+```sql
+CREATE OR REPLACE VIEW "public"."active_users" AS SELECT * FROM users WHERE active
+```
+
+Create with options:
+
+```sql
+CREATE VIEW "public"."active_users" WITH (security_barrier = true, check_option = local) AS SELECT * FROM users WHERE active
+```
+
+Rename:
+
+```sql
+ALTER VIEW "public"."old_name" RENAME TO "new_name"
+```
+
+### Reversibility
+
+For create/drop/modify operations, the planner adds reverse SQL when enough information exists:
+
+- Add view reverse: `DROP VIEW ...`
+- Drop view reverse: `CREATE VIEW ... AS ...`
+- Modify view reverse: `CREATE OR REPLACE VIEW ... AS <old definition>`
+- Rename view reverse: rename back to the original name
+
+This follows the same pattern used by other Postgres migration changes.
+
+## SQLSpec and HCL Flow
+
+SQLSpec/HCL is the path between Atlas schema objects and HCL files.
+
+Relevant files:
+
+- `sql/sqlspec/sqlspec.go`
+- `sql/internal/specutil/convert.go`
+- `sql/internal/specutil/spec.go`
+- `sql/postgres/sqlspec.go`
+- `sql/postgres/driver.go`
+- `sql/postgres/sqlspec_test.go`
+
+### HCL Shape
+
+Views are represented as top-level schema objects:
+
+```hcl
+schema "public" {}
+
+view "active_users" {
+  schema     = schema.public
+  as         = "SELECT id FROM users WHERE active"
+  comment    = "active users"
+  security_barrier = true
+  security_invoker = true
+  check_option     = "local"
+  depends_on = [table.users]
+}
+```
+
+For multi-line definitions, the serializer can emit an indented heredoc:
+
+```hcl
+view "active_users" {
+  schema = schema.public
+  as = <<-SQL
+    SELECT id
+    FROM users
+    WHERE active
+    SQL
+}
+```
+
+### SQLSpec Model
+
+`sql/sqlspec/sqlspec.go` now defines:
+
+```go
+type View struct {
+    Name      string
+    Qualifier string
+    Schema    *schemahcl.Ref
+    As        cty.Value
+    schemahcl.DefaultExtension
+    Range *hcl.Range
+}
+```
+
+It implements the same schema-object interface as tables and sequences:
+
+- `Label()`
+- `QualifierLabel()`
+- `SetQualifier(q)`
+- `SchemaRef()`
+
+This allows the existing `specutil.QualifyObjects` helper to qualify duplicate view names across schemas.
+
+### Registering HCL Resource
+
+The view resource is registered globally:
+
+```go
+schemahcl.Register("view", &View{})
+```
+
+This allows HCL evaluation to decode `view` blocks into `sqlspec.View`.
+
+### Common Spec Utility Support
+
+`sql/internal/specutil` now carries views through the shared conversion layer.
+
+`ScanDoc` includes:
+
+```go
+Views []*sqlspec.View
+```
+
+`ScanFuncs` includes:
+
+```go
+View ConvertViewFunc
+```
+
+`SchemaFuncs` includes:
+
+```go
+View ViewSpecFunc
+```
+
+This is important because Postgres, MySQL, SQLite, and future drivers all route through shared SQLSpec helpers. Without this shared support, adding `viewSpec` only in Postgres would not be enough.
+
+### HCL to Schema
+
+`specutil.Scan` now iterates over `doc.Views`.
+
+For each `sqlspec.View`:
+
+1. Resolve the `schema = schema.<name>` reference.
+2. Find the matching `schema.Schema`.
+3. Convert the spec with the driver-provided `View` converter.
+4. Attach it using `s.AddViews(v)`.
+5. Parse optional `depends_on`.
+
+The common converter is:
+
+```go
+func View(spec *sqlspec.View, parent *schema.Schema) (*schema.View, error)
+```
+
+It validates that `as` exists and is a string value, then creates:
+
+```go
+schema.NewView(spec.Name, spec.As.AsString()).SetSchema(parent)
+```
+
+It also carries over:
+
+- source position
+- `comment`
+
+### Schema to HCL
+
+`specutil.FromSchema` now calls the driver-provided view spec function for every `s.Views`.
+
+The common helper:
+
+```go
+func FromView(v *schema.View) (*sqlspec.View, error)
+```
+
+converts:
+
+- `schema.View.Name` to `view "<name>"`
+- `schema.View.Def` to `as`
+- `schema.Comment` to `comment`
+- `postgres.ViewOptions` to `security_barrier`, `security_invoker`, and `check_option`
+- `schema.View.Deps` to `depends_on`
+
+### Postgres Wiring
+
+`sql/postgres/driver.go` wires the Postgres driver into shared SQLSpec conversion:
+
+```go
+specFuncs = &specutil.SchemaFuncs{
+    Table: tableSpec,
+    View:  viewSpec,
+}
+
+scanFuncs = &specutil.ScanFuncs{
+    Table: convertTable,
+    View:  convertView,
+}
+```
+
+`sql/postgres/sqlspec.go` provides the thin Postgres wrappers:
+
+```go
+func convertView(spec *sqlspec.View, parent *schema.Schema) (*schema.View, error) {
+    return specutil.View(spec, parent)
+}
+
+func viewSpec(v *schema.View) (*sqlspec.View, error) {
+    return specutil.FromView(v)
+}
+```
+
+The wrappers add Postgres-specific view options on top of the shared SQLSpec view conversion.
+
+## Dev Database Normalization
+
+Relevant file:
+
+- `sql/internal/sqlx/dev.go`
+
+Dev normalization now emits `AddView` changes after tables.
+
+This matters because Atlas often normalizes desired state by applying it to a dev database, inspecting it back, and comparing the normalized result. Without creating views in the dev database, desired HCL containing views would lose those views during normalization.
+
+The order is important:
+
+1. Create schemas.
+2. Create tables.
+3. Create views.
+
+Views usually depend on tables, so creating tables first keeps the simple path correct.
+
+## Exclude Flow
+
+Relevant file:
+
+- `sql/schema/exclude.go`
+
+Views can now be excluded like schema objects.
+
+The exclude type is:
+
+```go
+typeV = "view"
+```
+
+This lets exclude patterns remove matching views from inspected schemas and realms.
+
+Example intent:
+
+```go
+schema.ExcludeSchema(s, []string{"*.some_view"})
+```
+
+The exact matching behavior follows the existing Atlas exclude pattern implementation.
+
+## Dependency Handling
+
+Views support explicit HCL dependencies through `depends_on`.
+
+Example:
+
+```hcl
+table "users" {
+  schema = schema.public
+  column "id" {
+    type = int
+  }
+}
+
+view "active_users" {
+  schema     = schema.public
+  as         = "SELECT id FROM users WHERE active"
+  depends_on = [table.users]
+}
+```
+
+During scan:
+
+- `depends_on` references are parsed as HCL references.
+- Table references resolve through the existing table lookup path.
+- View references resolve through the new view lookup path.
+- Resolved objects are added to `View.Deps`.
+
+During marshal:
+
+- `View.Deps` is emitted back as `depends_on`.
+- Duplicate object names across schemas are qualified where needed.
+
+Current database inspection does not infer dependencies from Postgres catalogs. Dependencies are preserved when they are present in HCL or schema state, and inspected views now include SQL definition, comment, options, and column metadata.
+
+The planner sorts declared dependencies:
+
+- `AddView` waits for its declared table/view/object dependencies.
+- `DropTable` waits for declared dependent `DropView` changes.
+- `DropView` chains are ordered when one view declares a dependency on another.
+- `DropSchema` waits for views in that schema to be dropped.
+
+This improves migration ordering when `View.Deps` is present. It is not the same as full database dependency inference; inspected views still need a catalog dependency pass to populate `View.Deps` automatically.
+
+## Tests
+
+The implementation is covered in these areas:
+
+- `sql/postgres/inspect_test.go`
+  - Verifies that `InspectViews` queries and populates views, columns, and options.
+- `sql/postgres/diff_test.go`
+  - Verifies add, drop, and modify view diff changes.
+- `sql/postgres/migrate_test.go`
+  - Verifies SQL planning for add, modify, drop, and rename view changes.
+- `sql/postgres/sqlspec_test.go`
+  - Verifies HCL to schema and schema to HCL view round trips.
+- `sql/internal/sqlx/plan_test.go`
+  - Verifies view dependency sorting for add/drop changes.
+
+Commands used for verification:
+
+```sh
+GOCACHE=/Users/mac/Downloads/atlas-master/.gocache go test ./sql/schema ./sql/internal/sqlx ./sql/internal/specutil ./sql/postgres
+GOCACHE=/Users/mac/Downloads/atlas-master/.gocache go test ./sql/...
+```
+
+Both passed after the view support changes.
+
+## End-to-End Example
+
+Given HCL:
+
+```hcl
+schema "public" {}
+
+table "users" {
+  schema = schema.public
+  column "id" {
+    type = int
+  }
+  column "active" {
+    type = bool
+  }
+}
+
+view "active_users" {
+  schema     = schema.public
+  as         = "SELECT id FROM users WHERE active"
+  depends_on = [table.users]
+}
+```
+
+The flow is:
+
+1. `schemahcl` decodes `view "active_users"` into `sqlspec.View`.
+2. `specutil.Scan` resolves `schema.public`.
+3. Postgres `convertView` calls `specutil.View`.
+4. A `schema.View` is added to `schema.Schema.Views`.
+5. Diff compares current and desired views.
+6. If the view is missing, diff emits `schema.AddView`.
+7. Postgres planner converts that to:
+
+```sql
+CREATE VIEW "public"."active_users" AS SELECT id FROM users WHERE active
+```
+
+If the database already has the view but with a different definition, diff emits `schema.ModifyView`, and the planner emits:
+
+```sql
+CREATE OR REPLACE VIEW "public"."active_users" AS SELECT id FROM users WHERE active
+```
+
+## Design Notes
+
+The implementation intentionally uses `schema.View` directly instead of routing views through generic `schema.Object` changes.
+
+Reason:
+
+- Views are already a core schema concept.
+- Tables and views both live directly under `schema.Schema`.
+- First-class changes are easier to diff, plan, test, and reason about.
+- Postgres has native DDL operations for views, so explicit change types map cleanly to SQL.
+
+Generic `AddObject`-style handling remains useful for extension-specific or driver-specific objects, but ordinary views are common enough to deserve first-class support.
+
+## Current Limitations and Follow-Ups
+
+### Materialized Views
+
+Materialized views are not included yet.
+
+Postgres stores them as `pg_class.relkind = 'm'`, while this implementation only inspects `relkind = 'v'`.
+
+Adding materialized views should probably use either:
+
+- a separate `schema.MaterializedView` type, or
+- a view attribute that clearly changes planning behavior.
+
+The planner would need `CREATE MATERIALIZED VIEW`, `DROP MATERIALIZED VIEW`, and refresh-related decisions.
+
+### View Attributes
+
+Native view options are modeled for ordinary views:
+
+- `security_barrier`
+- `security_invoker`
+- `check_option`
+
+Other future view attributes, if needed, should follow the same path: inspect, schema attr, diff, SQLSpec, migration planning, and tests.
+
+### Dependency Inference
+
+Inspected views currently do not populate `View.Deps` from Postgres catalogs.
+
+Potential source:
+
+- `pg_depend`
+- `pg_rewrite`
+- `pg_class`
+- `pg_namespace`
+
+This is useful for ordering complex view graphs, but it should be added carefully because Postgres dependency catalogs can include internal rewrite-rule dependencies.
+
+### Rename Detection
+
+`schema.RenameView` exists and Postgres can plan it, but generic diff does not infer renames.
+
+Current behavior for renamed views is drop plus add.
+
+Rename inference would need heuristics such as matching identical definitions across removed and added views. That is intentionally not included yet because incorrect rename detection can be worse than a conservative drop/add plan.
+
+### Functions and Triggers
+
+Functions and triggers are still separate work.
+
+A likely implementation path:
+
+1. Add or confirm schema model types.
+2. Add inspect queries.
+3. Add SQLSpec structs.
+4. Add specutil conversion support.
+5. Add diff changes.
+6. Add Postgres migration planning.
+7. Add tests at each layer.
+
+Do not assume the view implementation automatically covers functions or triggers. They need their own SQL semantics and dependency handling.
