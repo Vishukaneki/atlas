@@ -11,6 +11,7 @@ import (
 	"hash/fnv"
 	"math/rand"
 	"net/url"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -634,6 +635,17 @@ func (s *state) addObject(add *schema.AddObject) error {
 			Reverse: drop,
 			Comment: fmt.Sprintf("create enum type %q", o.T),
 		})
+	case *Function:
+		create, drop := s.createDropFunction(o)
+		s.append(&migrate.Change{
+			Source:  add,
+			Cmd:     create,
+			Reverse: drop,
+			Comment: fmt.Sprintf("create function %q", o.Name),
+		})
+		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
+			s.append(s.functionComment(add, o, c.Text, ""))
+		}
 	default:
 		// unsupported object type.
 	}
@@ -650,6 +662,14 @@ func (s *state) dropObject(drop *schema.DropObject) error {
 			Reverse: create,
 			Comment: fmt.Sprintf("drop enum type %q", o.T),
 		})
+	case *Function:
+		create, dropF := s.createDropFunction(o)
+		s.append(&migrate.Change{
+			Source:  drop,
+			Cmd:     dropF,
+			Reverse: create,
+			Comment: fmt.Sprintf("drop function %q", o.Name),
+		})
 	default:
 		// unsupported object type.
 	}
@@ -659,6 +679,26 @@ func (s *state) dropObject(drop *schema.DropObject) error {
 func (s *state) modifyObject(modify *schema.ModifyObject) error {
 	if _, ok := modify.From.(*schema.EnumType); ok {
 		return s.alterEnum(modify)
+	}
+	if from, ok := modify.From.(*Function); ok {
+		to, ok := modify.To.(*Function)
+		if !ok {
+			return fmt.Errorf("altering objects (%T) to (%T) is not supported", modify.From, modify.To)
+		}
+		s.append(&migrate.Change{
+			Source:  modify,
+			Cmd:     s.createFunction("CREATE OR REPLACE FUNCTION", to),
+			Reverse: s.createFunction("CREATE OR REPLACE FUNCTION", from),
+			Comment: fmt.Sprintf("modify function %q", to.Name),
+		})
+		if change := sqlx.CommentDiff(from.Attrs, to.Attrs); change != nil {
+			cfrom, cto, err := commentChange(change)
+			if err != nil {
+				return err
+			}
+			s.append(s.functionComment(modify, to, cto, cfrom))
+		}
+		return nil
 	}
 	return nil // unimplemented.
 }
@@ -673,38 +713,73 @@ func (*diff) RealmObjectDiff(_, _ *schema.Realm) ([]schema.Change, error) {
 // one state to the other.
 func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([]schema.Change, error) {
 	var changes []schema.Change
-	// Drop or modify enums.
+	// Drop or modify objects.
 	for _, o1 := range from.Objects {
-		e1, ok := o1.(*schema.EnumType)
-		if !ok {
+		switch o1 := o1.(type) {
+		case *schema.EnumType:
+			o2, ok := to.Object(func(o schema.Object) bool {
+				e2, ok := o.(*schema.EnumType)
+				return ok && o1.T == e2.T
+			})
+			if !ok {
+				changes = append(changes, &schema.DropObject{O: o1})
+				continue
+			}
+			if e2 := o2.(*schema.EnumType); !sqlx.ValuesEqual(o1.Values, e2.Values) {
+				changes = append(changes, &schema.ModifyObject{From: o1, To: e2})
+			}
+		case *Function:
+			o2, ok := to.Object(func(o schema.Object) bool {
+				f2, ok := o.(*Function)
+				return ok && sameFunction(o1, f2)
+			})
+			if !ok {
+				changes = append(changes, &schema.DropObject{O: o1})
+				continue
+			}
+			if f2 := o2.(*Function); functionChanged(o1, f2) {
+				changes = append(changes, &schema.ModifyObject{From: o1, To: f2})
+			}
+		default:
 			continue // Unsupported object type.
-		}
-		o2, ok := to.Object(func(o schema.Object) bool {
-			e2, ok := o.(*schema.EnumType)
-			return ok && e1.T == e2.T
-		})
-		if !ok {
-			changes = append(changes, &schema.DropObject{O: o1})
-			continue
-		}
-		if e2 := o2.(*schema.EnumType); !sqlx.ValuesEqual(e1.Values, e2.Values) {
-			changes = append(changes, &schema.ModifyObject{From: e1, To: e2})
 		}
 	}
-	// Add new enums.
+	// Add new objects.
 	for _, o1 := range to.Objects {
-		e1, ok := o1.(*schema.EnumType)
-		if !ok {
+		switch o1 := o1.(type) {
+		case *schema.EnumType:
+			if _, ok := from.Object(func(o schema.Object) bool {
+				e2, ok := o.(*schema.EnumType)
+				return ok && o1.T == e2.T
+			}); !ok {
+				changes = append(changes, &schema.AddObject{O: o1})
+			}
+		case *Function:
+			if _, ok := from.Object(func(o schema.Object) bool {
+				f2, ok := o.(*Function)
+				return ok && sameFunction(o1, f2)
+			}); !ok {
+				changes = append(changes, &schema.AddObject{O: o1})
+			}
+		default:
 			continue // Unsupported object type.
-		}
-		if _, ok := from.Object(func(o schema.Object) bool {
-			e2, ok := o.(*schema.EnumType)
-			return ok && e1.T == e2.T
-		}); !ok {
-			changes = append(changes, &schema.AddObject{O: e1})
 		}
 	}
 	return changes, nil
+}
+
+func sameFunction(f1, f2 *Function) bool {
+	return f1.Name == f2.Name && f1.Args == f2.Args
+}
+
+func functionChanged(f1, f2 *Function) bool {
+	return f1.Returns != f2.Returns ||
+		f1.Lang != f2.Lang ||
+		f1.Volatility != f2.Volatility ||
+		f1.SecurityDefiner != f2.SecurityDefiner ||
+		f1.Strict != f2.Strict ||
+		!reflect.DeepEqual(f1.Attrs, f2.Attrs) ||
+		sqlx.BodyDefChanged(f1.Body, f2.Body)
 }
 
 func convertDomains(_ []*sqlspec.Table, domains []*domain, _ *schema.Realm) error {
@@ -762,6 +837,8 @@ func objectSpec(d *doc, spec *specutil.SchemaSpec, s *schema.Schema) error {
 				Values: e.Values,
 				Schema: specutil.SchemaRef(spec.Schema.Name),
 			})
+		} else if f, ok := o.(*Function); ok {
+			d.Functions = append(d.Functions, functionSpec(f))
 		}
 	}
 	return nil

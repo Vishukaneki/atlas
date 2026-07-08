@@ -389,6 +389,69 @@ schema "public" {
 `, string(buf))
 }
 
+func TestUnmarshalSpec_Function(t *testing.T) {
+	var (
+		s schema.Schema
+		f = `
+schema "public" {}
+function "add_one" {
+  schema           = schema.public
+  args             = "n integer"
+  returns          = "integer"
+  language         = "sql"
+  volatility       = "immutable"
+  strict           = true
+  security_definer = true
+  as               = "SELECT n + 1"
+  comment          = "adds one"
+}
+`
+	)
+	require.NoError(t, EvalHCLBytes([]byte(f), &s, nil))
+	require.Len(t, s.Objects, 1)
+	fn := s.Objects[0].(*Function)
+	require.Equal(t, "add_one", fn.Name)
+	require.Equal(t, "n integer", fn.Args)
+	require.Equal(t, "integer", fn.Returns)
+	require.Equal(t, "sql", fn.Lang)
+	require.Equal(t, "SELECT n + 1", fn.Body)
+	require.Equal(t, "IMMUTABLE", fn.Volatility)
+	require.True(t, fn.SecurityDefiner)
+	require.True(t, fn.Strict)
+	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "adds one"}}, fn.Attrs)
+}
+
+func TestMarshalSpec_Function(t *testing.T) {
+	s := schema.New("public")
+	s.AddObjects(&Function{
+		Name:       "add_one",
+		Schema:     s,
+		Args:       "n integer",
+		Returns:    "integer",
+		Lang:       "sql",
+		Body:       "SELECT n + 1",
+		Volatility: "IMMUTABLE",
+		Strict:     true,
+		Attrs:      []schema.Attr{&schema.Comment{Text: "adds one"}},
+	})
+
+	buf, err := MarshalHCL(s)
+	require.NoError(t, err)
+	require.Equal(t, `function "add_one" {
+  schema     = schema.public
+  args       = "n integer"
+  returns    = "integer"
+  language   = "sql"
+  as         = "SELECT n + 1"
+  volatility = "immutable"
+  strict     = true
+  comment    = "adds one"
+}
+schema "public" {
+}
+`, string(buf))
+}
+
 func TestUnmarshalSpec_IndexType(t *testing.T) {
 	f := `
 schema "s" {}

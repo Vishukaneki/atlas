@@ -25,6 +25,7 @@ type (
 	doc struct {
 		Tables        []*sqlspec.Table    `spec:"table"`
 		Views         []*sqlspec.View     `spec:"view"`
+		Functions     []*function         `spec:"function"`
 		Enums         []*enum             `spec:"enum"`
 		Domains       []*domain           `spec:"domain"`
 		Composites    []*composite        `spec:"composite"`
@@ -92,6 +93,21 @@ type (
 		schemahcl.DefaultExtension
 	}
 
+	// function holds the specification for a Postgres function.
+	function struct {
+		Name            string         `spec:",name"`
+		Qualifier       string         `spec:",qualifier"`
+		Schema          *schemahcl.Ref `spec:"schema"`
+		Args            string         `spec:"args"`
+		Returns         string         `spec:"returns"`
+		Language        string         `spec:"language"`
+		As              cty.Value      `spec:"as"`
+		Volatility      string         `spec:"volatility"`
+		SecurityDefiner bool           `spec:"security_definer,omitempty"`
+		Strict          bool           `spec:"strict,omitempty"`
+		schemahcl.DefaultExtension
+	}
+
 	// aggregate holds the specification for an aggregation function.
 	aggregate struct {
 		Name      string         `spec:",name"`
@@ -126,6 +142,7 @@ func (d *doc) merge(d1 *doc) {
 	d.Enums = append(d.Enums, d1.Enums...)
 	d.Tables = append(d.Tables, d1.Tables...)
 	d.Views = append(d.Views, d1.Views...)
+	d.Functions = append(d.Functions, d1.Functions...)
 	d.Domains = append(d.Domains, d1.Domains...)
 	d.Composites = append(d.Composites, d1.Composites...)
 	d.Schemas = append(d.Schemas, d1.Schemas...)
@@ -192,8 +209,21 @@ func (a *aggregate) SetQualifier(q string) { a.Qualifier = q }
 // SchemaRef returns the schema reference for the aggregate.
 func (a *aggregate) SchemaRef() *schemahcl.Ref { return a.Schema }
 
+// Label returns the defaults label used for the function resource.
+func (f *function) Label() string { return f.Name }
+
+// QualifierLabel returns the qualifier label used for the function resource, if any.
+func (f *function) QualifierLabel() string { return f.Qualifier }
+
+// SetQualifier sets the qualifier label used for the function resource.
+func (f *function) SetQualifier(q string) { f.Qualifier = q }
+
+// SchemaRef returns the schema reference for the function.
+func (f *function) SchemaRef() *schemahcl.Ref { return f.Schema }
+
 func init() {
 	schemahcl.Register("enum", &enum{})
+	schemahcl.Register("function", &function{})
 	schemahcl.Register("domain", &domain{})
 	schemahcl.Register("policy", &policy{})
 	schemahcl.Register("composite", &composite{})
@@ -229,6 +259,9 @@ func (c *Codec) EvalOptions(p *hclparse.Parser, v any, opts *schemahcl.EvalOptio
 		if err := convertAggregate(&d, v); err != nil {
 			return err
 		}
+		if err := convertFunctions(d.Functions, v); err != nil {
+			return err
+		}
 		if err := convertSequences(d.Tables, d.Sequences, v); err != nil {
 			return err
 		}
@@ -260,6 +293,9 @@ func (c *Codec) EvalOptions(p *hclparse.Parser, v any, opts *schemahcl.EvalOptio
 			return err
 		}
 		if err := convertAggregate(&d, r); err != nil {
+			return err
+		}
+		if err := convertFunctions(d.Functions, r); err != nil {
 			return err
 		}
 		if err := convertSequences(d.Tables, d.Sequences, r); err != nil {
@@ -303,6 +339,9 @@ func (c *Codec) MarshalSpec(v any) ([]byte, error) {
 			return nil, err
 		}
 		if err := specutil.QualifyObjects(d.Views); err != nil {
+			return nil, err
+		}
+		if err := specutil.QualifyObjects(d.Functions); err != nil {
 			return nil, err
 		}
 		if err := specutil.QualifyObjects(d.Aggregates); err != nil {
@@ -711,6 +750,7 @@ func schemaSpec(s *schema.Schema) (*doc, error) {
 	d := &doc{
 		Tables:     spec.Tables,
 		Views:      spec.Views,
+		Functions:  make([]*function, 0, len(s.Objects)),
 		Schemas:    []*sqlspec.Schema{spec.Schema},
 		Enums:      make([]*enum, 0, len(s.Objects)),
 		Domains:    make([]*domain, 0, len(s.Objects)),
@@ -781,6 +821,76 @@ func convertViewOptions(spec *sqlspec.View, v *schema.View) error {
 		v.Attrs = append(v.Attrs, &opts)
 	}
 	return nil
+}
+
+func convertFunctions(specs []*function, r *schema.Realm) error {
+	for _, spec := range specs {
+		name, err := specutil.SchemaName(spec.Schema)
+		if err != nil {
+			return fmt.Errorf("cannot extract schema name for function %q: %w", spec.Name, err)
+		}
+		s, ok := r.Schema(name)
+		if !ok {
+			return fmt.Errorf("schema %q not found for function %q", name, spec.Name)
+		}
+		if spec.As == cty.NilVal || spec.As.IsNull() {
+			return fmt.Errorf("missing body for function %q", spec.Name)
+		}
+		if spec.As.Type() != cty.String {
+			return fmt.Errorf("unsupported body type for function %q: %s", spec.Name, spec.As.Type().FriendlyName())
+		}
+		f := &Function{
+			Name:            spec.Name,
+			Schema:          s,
+			Args:            spec.Args,
+			Returns:         spec.Returns,
+			Lang:            spec.Language,
+			Body:            spec.As.AsString(),
+			Volatility:      strings.ToUpper(spec.Volatility),
+			SecurityDefiner: spec.SecurityDefiner,
+			Strict:          spec.Strict,
+		}
+		if f.Volatility == "" {
+			f.Volatility = "VOLATILE"
+		}
+		if attr, ok := spec.Attr("comment"); ok {
+			c, err := attr.String()
+			if err != nil {
+				return err
+			}
+			f.Attrs = append(f.Attrs, &schema.Comment{Text: c})
+		}
+		s.Objects = append(s.Objects, f)
+	}
+	return nil
+}
+
+func functionSpec(f *Function) *function {
+	spec := &function{
+		Name:            f.Name,
+		Args:            f.Args,
+		Returns:         f.Returns,
+		Language:        f.Lang,
+		As:              functionBodyValue(f.Body),
+		Volatility:      strings.ToLower(f.Volatility),
+		SecurityDefiner: f.SecurityDefiner,
+		Strict:          f.Strict,
+	}
+	if f.Schema != nil {
+		spec.Schema = specutil.SchemaRef(f.Schema.Name)
+	}
+	if c := (schema.Comment{}); sqlx.Has(f.Attrs, &c) {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
+	}
+	return spec
+}
+
+func functionBodyValue(body string) cty.Value {
+	body = sqlspec.MightHeredoc(body)
+	if strings.HasPrefix(body, "<<-SQL\n") {
+		return schemahcl.RawExprValue(&schemahcl.RawExpr{X: body})
+	}
+	return cty.StringVal(body)
 }
 
 // tableSpec converts from a concrete Postgres sqlspec.Table to a schema.Table.

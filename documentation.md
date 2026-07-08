@@ -2,7 +2,7 @@
 
 This document explains the production-grade view support added to the Postgres driver path. It focuses on how views move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
 
-The current implemented scope is ordinary Postgres views. Functions, triggers, extensions, domains beyond the existing type support, and richer sequence handling are separate follow-up areas.
+The current implemented scope is ordinary Postgres views and a first pass for ordinary Postgres functions. Triggers, extensions, domains beyond the existing type support, procedures, and richer sequence handling are separate follow-up areas.
 
 ## Scope
 
@@ -26,13 +26,19 @@ Implemented:
 - Dev database normalization support for creating views in dev schemas.
 - Exclusion support for views.
 - Tests for inspect, diff, migration planning, and SQLSpec round trips.
+- Driver-specific Postgres function objects:
+  - inspection through `InspectFuncs`
+  - diff through `AddObject`, `DropObject`, and `ModifyObject`
+  - migration planning through `CREATE FUNCTION`, `CREATE OR REPLACE FUNCTION`, and `DROP FUNCTION`
+  - SQLSpec/HCL `function` blocks
 
 Not implemented in this pass:
 
 - Materialized views.
 - Dependency graph extraction from the database.
 - View ownership, grants, and privileges.
-- Functions.
+- Procedures.
+- Function ownership, grants, privileges, costs, rows, support functions, leakproof, parallel safety, transforms, and SET configuration clauses.
 - Triggers.
 - Extensions as first-class `schema.Object` structs.
 - General sequence diffing beyond the existing identity/serial-related paths.
@@ -663,6 +669,144 @@ Reason:
 - Postgres has native DDL operations for views, so explicit change types map cleanly to SQL.
 
 Generic `AddObject`-style handling remains useful for extension-specific or driver-specific objects, but ordinary views are common enough to deserve first-class support.
+
+## Function Support
+
+Functions are implemented as Postgres-specific schema objects, not as a global `schema.Function` type.
+
+The object model is:
+
+```go
+type Function struct {
+    schema.Object
+    Name            string
+    Schema          *schema.Schema
+    Args            string
+    Returns         string
+    Lang            string
+    Body            string
+    Volatility      string
+    SecurityDefiner bool
+    Strict          bool
+    Attrs           []schema.Attr
+    Deps            []schema.Object
+}
+```
+
+The key design choice is that function arguments are stored as a raw Postgres identity argument string, for example:
+
+```text
+n integer
+```
+
+or:
+
+```text
+integer, text
+```
+
+This avoids writing a brittle SQL argument parser and gives Postgres exactly the signature it needs for `DROP FUNCTION`.
+
+### Function Inspect Flow
+
+Functions are inspected when `schema.InspectFuncs` is enabled.
+
+`InspectSchema` and `InspectRealm` both call the Postgres function inspector. The query reads from:
+
+- `pg_proc`
+- `pg_namespace`
+- `pg_language`
+- `pg_depend`
+
+It returns:
+
+- schema
+- function name
+- identity arguments from `pg_get_function_identity_arguments`
+- result type from `pg_get_function_result`
+- language
+- body from `prosrc`
+- volatility
+- strict flag
+- security definer flag
+- comment
+
+Only ordinary functions are included:
+
+```sql
+p.prokind = 'f'
+```
+
+Procedures and aggregates are intentionally excluded for now.
+
+Extension-owned functions are excluded using `pg_depend.deptype = 'e'`, matching the existing extension-owned object filtering pattern.
+
+### Function Diff Flow
+
+Functions are diffed as schema objects.
+
+The identity key is:
+
+```go
+name + args
+```
+
+If name or identity arguments change, Atlas treats it as drop plus add.
+
+If the identity is the same, Atlas emits `schema.ModifyObject` when any of these change:
+
+- return type
+- language
+- volatility
+- security definer flag
+- strict flag
+- comment attrs
+- function body, using `BodyDefChanged`
+
+### Function Migration Flow
+
+Add:
+
+```sql
+CREATE FUNCTION "public"."add_one" (n integer) RETURNS integer LANGUAGE "sql" IMMUTABLE STRICT AS 'SELECT n + 1'
+```
+
+Modify:
+
+```sql
+CREATE OR REPLACE FUNCTION "public"."add_one" (n integer) RETURNS integer LANGUAGE "sql" STABLE AS 'SELECT n + 1'
+```
+
+Drop:
+
+```sql
+DROP FUNCTION "public"."add_one" (n integer)
+```
+
+Comments:
+
+```sql
+COMMENT ON FUNCTION "public"."add_one" (n integer) IS 'adds one'
+```
+
+### Function HCL Shape
+
+```hcl
+schema "public" {}
+
+function "add_one" {
+  schema     = schema.public
+  args       = "n integer"
+  returns    = "integer"
+  language   = "sql"
+  as         = "SELECT n + 1"
+  volatility = "immutable"
+  strict     = true
+  comment    = "adds one"
+}
+```
+
+The `args` field is intentionally raw Postgres function identity syntax. This keeps the first implementation small and accurate for `CREATE FUNCTION` and `DROP FUNCTION`.
 
 ## Current Limitations and Follow-Ups
 

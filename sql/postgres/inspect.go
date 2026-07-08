@@ -68,6 +68,11 @@ func (i *inspect) InspectRealm(ctx context.Context, opts *schema.InspectRealmOpt
 				}
 			}
 		}
+		if mode.Is(schema.InspectFuncs) {
+			if err := i.functions(ctx, r); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return schema.ExcludeRealm(r, opts.Exclude)
 }
@@ -143,6 +148,11 @@ func (i *inspect) InspectSchema(ctx context.Context, name string, opts *schema.I
 			return nil, err
 		}
 		if err := i.viewColumns(ctx, r.Schemas[0]); err != nil {
+			return nil, err
+		}
+	}
+	if mode.Is(schema.InspectFuncs) {
+		if err := i.functions(ctx, r); err != nil {
 			return nil, err
 		}
 	}
@@ -264,6 +274,51 @@ func (i *inspect) views(ctx context.Context, realm *schema.Realm) error {
 			}
 			v.Attrs = append(v.Attrs, o)
 		}
+	}
+	return rows.Err()
+}
+
+func (i *inspect) functions(ctx context.Context, realm *schema.Realm) error {
+	args := make([]any, 0, len(realm.Schemas))
+	for _, s := range realm.Schemas {
+		args = append(args, s.Name)
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(functionsQuery, nArgs(0, len(args))), args...)
+	if err != nil {
+		return fmt.Errorf("postgres: querying functions: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			fSchema, name, args, returns, lang, body, volatility string
+			securityDefiner, strict                              bool
+			comment                                              sql.NullString
+		)
+		if err := rows.Scan(&fSchema, &name, &args, &returns, &lang, &body, &volatility, &securityDefiner, &strict, &comment); err != nil {
+			return fmt.Errorf("postgres: scanning function: %w", err)
+		}
+		s, ok := realm.Schema(fSchema)
+		if !ok {
+			return fmt.Errorf("schema %q was not found in realm", fSchema)
+		}
+		f := &Function{
+			Name:            name,
+			Schema:          s,
+			Args:            args,
+			Returns:         returns,
+			Lang:            lang,
+			Body:            body,
+			Volatility:      volatility,
+			SecurityDefiner: securityDefiner,
+			Strict:          strict,
+		}
+		if comment.Valid {
+			f.Attrs = append(f.Attrs, &schema.Comment{Text: comment.String})
+		}
+		s.Objects = append(s.Objects, f)
 	}
 	return rows.Err()
 }
@@ -1206,6 +1261,22 @@ type (
 		CheckOption     string
 	}
 
+	// Function describes a Postgres function.
+	Function struct {
+		schema.Object
+		Name            string
+		Schema          *schema.Schema
+		Args            string
+		Returns         string
+		Lang            string
+		Body            string
+		Volatility      string
+		SecurityDefiner bool
+		Strict          bool
+		Attrs           []schema.Attr
+		Deps            []schema.Object
+	}
+
 	// Concurrently describes the CONCURRENTLY clause to instruct Postgres to
 	// build or drop the index concurrently without blocking the current table.
 	// https://www.postgresql.org/docs/current/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY
@@ -1295,6 +1366,16 @@ func (c *CompositeType) SpecType() string {
 // SpecName returns the name of the composite type.
 func (c *CompositeType) SpecName() string {
 	return c.T
+}
+
+// SpecType returns the type of the function.
+func (f *Function) SpecType() string {
+	return "function"
+}
+
+// SpecName returns the name of the function.
+func (f *Function) SpecName() string {
+	return f.Name
 }
 
 // Underlying returns the underlying type of the array.
@@ -1667,6 +1748,34 @@ WHERE
 	AND d.objid IS NULL
 ORDER BY
 	n.nspname, c.relname
+`
+	functionsQuery = `
+SELECT
+	n.nspname AS function_schema,
+	p.proname AS function_name,
+	pg_get_function_identity_arguments(p.oid) AS function_arguments,
+	pg_get_function_result(p.oid) AS function_result,
+	l.lanname AS function_language,
+	p.prosrc AS function_body,
+	CASE p.provolatile
+		WHEN 'i' THEN 'IMMUTABLE'
+		WHEN 's' THEN 'STABLE'
+		ELSE 'VOLATILE'
+	END AS function_volatility,
+	p.prosecdef AS security_definer,
+	p.proisstrict AS strict,
+	pg_catalog.obj_description(p.oid, 'pg_proc') AS comment
+FROM
+	pg_catalog.pg_proc AS p
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+	JOIN pg_catalog.pg_language AS l ON l.oid = p.prolang
+	LEFT JOIN pg_depend AS d ON d.classid = 'pg_catalog.pg_proc'::regclass::oid AND d.objid = p.oid AND d.deptype = 'e'
+WHERE
+	p.prokind = 'f'
+	AND n.nspname IN (%s)
+	AND d.objid IS NULL
+ORDER BY
+	n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
 `
 	// Query to list enum values.
 	enumsQuery = `

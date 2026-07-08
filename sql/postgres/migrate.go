@@ -929,6 +929,16 @@ func (s *state) indexComment(src schema.Change, t *schema.Table, idx *schema.Ind
 	}
 }
 
+func (s *state) functionComment(src schema.Change, f *Function, to, from string) *migrate.Change {
+	b := s.Build("COMMENT ON FUNCTION").P(s.functionSignature(f)).P("IS")
+	return &migrate.Change{
+		Cmd:     b.Clone().P(quote(to)).String(),
+		Source:  src,
+		Comment: fmt.Sprintf("set comment to function: %q", f.Name),
+		Reverse: b.Clone().P(quote(from)).String(),
+	}
+}
+
 func (s *state) dropIndexes(src schema.Change, t *schema.Table, drops ...*schema.DropIndex) error {
 	adds := make([]*schema.AddIndex, len(drops))
 	for i, d := range drops {
@@ -1363,6 +1373,36 @@ func (s *state) createDropEnum(e *schema.EnumType) (string, string) {
 			}).
 			String(),
 		s.Build("DROP TYPE").P(name).String()
+}
+
+func (s *state) createDropFunction(f *Function) (string, string) {
+	return s.createFunction("CREATE FUNCTION", f), s.Build("DROP FUNCTION").P(s.functionSignature(f)).String()
+}
+
+func (s *state) createFunction(cmd string, f *Function) string {
+	b := s.Build(cmd).P(s.functionSignature(f))
+	if f.Returns != "" {
+		b.P("RETURNS", f.Returns)
+	}
+	if f.Lang != "" {
+		b.P("LANGUAGE").Ident(f.Lang)
+	}
+	if f.Volatility != "" {
+		b.P(f.Volatility)
+	}
+	if f.Strict {
+		b.P("STRICT")
+	}
+	if f.SecurityDefiner {
+		b.P("SECURITY DEFINER")
+	}
+	return b.P("AS").P(quote(f.Body)).String()
+}
+
+func (s *state) functionSignature(f *Function) string {
+	return s.Build("").P(s.typeIdent(f.Schema, f.Name)).Wrap(func(b *sqlx.Builder) {
+		b.P(f.Args)
+	}).String()
 }
 
 func (s *state) createDropView(v *schema.View) (string, string) {

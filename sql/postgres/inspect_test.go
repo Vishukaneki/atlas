@@ -25,6 +25,7 @@ var (
 	queryTables      = sqltest.Escape(fmt.Sprintf(tablesQuery, "$1"))
 	queryViews       = sqltest.Escape(fmt.Sprintf(viewsQuery, "$1"))
 	queryViewColumns = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2, $3"))
+	queryFunctions   = sqltest.Escape(fmt.Sprintf(functionsQuery, "$1"))
 	queryChecks      = sqltest.Escape(fmt.Sprintf(checksQuery, "$2"))
 	queryColumns     = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2"))
 	queryCRDBColumns = sqltest.Escape(fmt.Sprintf(crdbColumnsQuery, "$2"))
@@ -584,6 +585,48 @@ func TestDriver_InspectViews(t *testing.T) {
 			schema.NewView("user_names", "SELECT name FROM users").
 				AddColumns(&schema.Column{Name: "name", Type: &schema.ColumnType{Raw: "text", Null: true, Type: &schema.StringType{T: "text"}}}),
 		))
+		return r.Schemas[0]
+	}(), s)
+}
+
+func TestDriver_InspectFuncs(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	mk := mock{m}
+	mk.version("130000")
+	drv, err := Open(db)
+	require.NoError(t, err)
+	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ schema_name | comment 
+-------------+---------
+ public      | nil
+`))
+	m.ExpectQuery(queryFunctions).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ function_schema | function_name | function_arguments | function_result | function_language | function_body | function_volatility | security_definer | strict | comment
+-----------------+---------------+--------------------+-----------------+-------------------+---------------+---------------------+------------------+--------+----------------
+ public          | add_one       | n integer          | integer         | sql               | SELECT n + 1  | IMMUTABLE           | false            | true   | adds one
+`))
+	s, err := drv.InspectSchema(context.Background(), "public", &schema.InspectOptions{
+		Mode: schema.InspectSchemas | schema.InspectFuncs,
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, func() *schema.Schema {
+		s := schema.New("public")
+		r := schema.NewRealm(s.AddObjects(&Function{
+			Name:       "add_one",
+			Schema:     s,
+			Args:       "n integer",
+			Returns:    "integer",
+			Lang:       "sql",
+			Body:       "SELECT n + 1",
+			Volatility: "IMMUTABLE",
+			Strict:     true,
+			Attrs:      []schema.Attr{&schema.Comment{Text: "adds one"}},
+		}))
 		return r.Schemas[0]
 	}(), s)
 }

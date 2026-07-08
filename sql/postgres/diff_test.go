@@ -513,15 +513,32 @@ func TestDiff_SchemaDiff(t *testing.T) {
 	require.NoError(t, err)
 	from := schema.New("public").
 		AddTables(schema.NewTable("users"), schema.NewTable("pets")).
-		AddObjects(&schema.EnumType{T: "dropped"}, &schema.EnumType{T: "modified", Values: []string{"a"}}, &schema.EnumType{T: "unchanged"})
+		AddObjects(
+			&schema.EnumType{T: "dropped"},
+			&schema.EnumType{T: "modified", Values: []string{"a"}},
+			&schema.EnumType{T: "unchanged"},
+			&Function{Name: "dropped_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
+			&Function{Name: "modified_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
+			&Function{Name: "unchanged_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
+		)
 	to := schema.New("public").AddTables(schema.NewTable("users").AddColumns(schema.NewIntColumn("t2_id", "int")), schema.NewTable("groups")).
-		AddObjects(&schema.EnumType{T: "modified", Values: []string{"b"}}, &schema.EnumType{T: "unchanged"}, &schema.EnumType{T: "added"})
+		AddObjects(
+			&schema.EnumType{T: "modified", Values: []string{"b"}},
+			&schema.EnumType{T: "unchanged"},
+			&schema.EnumType{T: "added"},
+			&Function{Name: "modified_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1 + 1", Volatility: "VOLATILE"},
+			&Function{Name: "unchanged_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
+			&Function{Name: "added_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
+		)
 	changes, err := drv.SchemaDiff(from, to)
 	require.NoError(t, err)
 	require.EqualValues(t, []schema.Change{
 		&schema.DropObject{O: from.Objects[0]},
 		&schema.ModifyObject{From: from.Objects[1], To: to.Objects[0]},
+		&schema.DropObject{O: from.Objects[3]},
+		&schema.ModifyObject{From: from.Objects[4], To: to.Objects[3]},
 		&schema.AddObject{O: to.Objects[2]},
+		&schema.AddObject{O: to.Objects[5]},
 		&schema.ModifyTable{T: to.Tables[0], Changes: []schema.Change{&schema.AddColumn{C: to.Tables[0].Columns[0]}}},
 		&schema.DropTable{T: from.Tables[1]},
 		&schema.AddTable{T: to.Tables[1]},

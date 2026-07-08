@@ -1907,6 +1907,37 @@ func TestPlanViews(t *testing.T) {
 	require.Equal(t, `CREATE VIEW "public"."v3" WITH (check_option = cascaded) AS SELECT 3`, changes.Changes[2].Reverse)
 }
 
+func TestPlanFunctions(t *testing.T) {
+	s := schema.New("public")
+	changes, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddObject{O: &Function{
+			Name:       "add_one",
+			Schema:     s,
+			Args:       "n integer",
+			Returns:    "integer",
+			Lang:       "sql",
+			Body:       "SELECT n + 1",
+			Volatility: "IMMUTABLE",
+			Strict:     true,
+			Attrs:      []schema.Attr{&schema.Comment{Text: "adds one"}},
+		}},
+		&schema.ModifyObject{
+			From: &Function{Name: "f", Schema: s, Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
+			To:   &Function{Name: "f", Schema: s, Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1 + 1", Volatility: "STABLE", SecurityDefiner: true},
+		},
+		&schema.DropObject{O: &Function{Name: "old", Schema: s, Args: "text", Returns: "text", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"}},
+	})
+	require.NoError(t, err)
+	require.Len(t, changes.Changes, 4)
+	require.Equal(t, `CREATE FUNCTION "public"."add_one" (n integer) RETURNS integer LANGUAGE "sql" IMMUTABLE STRICT AS 'SELECT n + 1'`, changes.Changes[0].Cmd)
+	require.Equal(t, `DROP FUNCTION "public"."add_one" (n integer)`, changes.Changes[0].Reverse)
+	require.Equal(t, `COMMENT ON FUNCTION "public"."add_one" (n integer) IS 'adds one'`, changes.Changes[1].Cmd)
+	require.Equal(t, `CREATE OR REPLACE FUNCTION "public"."f" (integer) RETURNS integer LANGUAGE "sql" STABLE SECURITY DEFINER AS 'SELECT $1 + 1'`, changes.Changes[2].Cmd)
+	require.Equal(t, `CREATE OR REPLACE FUNCTION "public"."f" (integer) RETURNS integer LANGUAGE "sql" VOLATILE AS 'SELECT $1'`, changes.Changes[2].Reverse)
+	require.Equal(t, `DROP FUNCTION "public"."old" (text)`, changes.Changes[3].Cmd)
+	require.Equal(t, `CREATE FUNCTION "public"."old" (text) RETURNS text LANGUAGE "sql" VOLATILE AS 'SELECT $1'`, changes.Changes[3].Reverse)
+}
+
 func TestIndentedPlan(t *testing.T) {
 	tests := []struct {
 		T   *schema.Table
