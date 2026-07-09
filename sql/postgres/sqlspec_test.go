@@ -389,6 +389,80 @@ schema "public" {
 `, string(buf))
 }
 
+func TestUnmarshalSpec_MaterializedView(t *testing.T) {
+	var s schema.Schema
+	f := `
+schema "public" {}
+table "users" {
+  schema = schema.public
+  column "id" {
+    type = int
+  }
+}
+materialized_view "active_mv" {
+  schema     = schema.public
+  as         = "SELECT id FROM users WHERE active"
+  comment    = "active snapshot"
+  depends_on = [table.users]
+  column "id" {
+    type = int
+  }
+  index "active_mv_id_idx" {
+    columns = [column.id]
+  }
+}
+`
+	require.NoError(t, EvalHCLBytes([]byte(f), &s, nil))
+	require.Len(t, s.Objects, 1)
+	mv := s.Objects[0].(*MaterializedView)
+	require.Equal(t, "active_mv", mv.Name)
+	require.Equal(t, "SELECT id FROM users WHERE active", mv.Def)
+	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "active snapshot"}}, mv.Attrs)
+	require.Len(t, mv.Columns, 1)
+	require.Len(t, mv.Indexes, 1)
+	require.Same(t, mv.Columns[0], mv.Indexes[0].Parts[0].C)
+	require.Len(t, mv.Deps, 1)
+	require.Same(t, s.Tables[0], mv.Deps[0])
+}
+
+func TestMarshalSpec_MaterializedView(t *testing.T) {
+	users := schema.NewTable("users").AddColumns(schema.NewIntColumn("id", "int"))
+	id := schema.NewIntColumn("id", "int")
+	mv := NewMaterializedView("active_mv", "SELECT id FROM users WHERE active").
+		SetComment("active snapshot").
+		AddColumns(id).
+		AddIndexes(&schema.Index{Name: "active_mv_id_idx", Parts: []*schema.IndexPart{{C: id}}}).
+		AddDeps(users)
+	s := schema.New("public").AddTables(users).AddObjects(mv)
+	mv.SetSchema(s)
+
+	buf, err := MarshalHCL(s)
+	require.NoError(t, err)
+	require.Equal(t, `table "users" {
+  schema = schema.public
+  column "id" {
+    null = false
+    type = int
+  }
+}
+materialized_view "active_mv" {
+  schema     = schema.public
+  as         = "SELECT id FROM users WHERE active"
+  comment    = "active snapshot"
+  depends_on = [table.users]
+  column "id" {
+    null = false
+    type = int
+  }
+  index "active_mv_id_idx" {
+    columns = [column.id]
+  }
+}
+schema "public" {
+}
+`, string(buf))
+}
+
 func TestUnmarshalSpec_Trigger(t *testing.T) {
 	var (
 		s schema.Schema

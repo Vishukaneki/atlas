@@ -676,6 +676,8 @@ func (s *state) addObject(add *schema.AddObject) error {
 		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
 			s.append(s.domainComment(add, o, c.Text, ""))
 		}
+	case *MaterializedView:
+		return s.addMaterializedView(add, o)
 	default:
 		// unsupported object type.
 	}
@@ -722,6 +724,8 @@ func (s *state) dropObject(drop *schema.DropObject) error {
 			Reverse: create,
 			Comment: fmt.Sprintf("drop domain %q", o.T),
 		})
+	case *MaterializedView:
+		return s.dropMaterializedView(drop, o)
 	default:
 		// unsupported object type.
 	}
@@ -784,6 +788,13 @@ func (s *state) modifyObject(modify *schema.ModifyObject) error {
 			return fmt.Errorf("altering objects (%T) to (%T) is not supported", modify.From, modify.To)
 		}
 		return s.alterDomain(modify, from, to)
+	}
+	if from, ok := modify.From.(*MaterializedView); ok {
+		to, ok := modify.To.(*MaterializedView)
+		if !ok {
+			return fmt.Errorf("altering objects (%T) to (%T) is not supported", modify.From, modify.To)
+		}
+		return s.modifyMaterializedView(modify, from, to)
 	}
 	return nil // unimplemented.
 }
@@ -849,6 +860,18 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 			if d2 := o2.(*DomainType); domainChanged(o1, d2) {
 				changes = append(changes, &schema.ModifyObject{From: o1, To: d2})
 			}
+		case *MaterializedView:
+			o2, ok := to.Object(func(o schema.Object) bool {
+				m2, ok := o.(*MaterializedView)
+				return ok && sameMaterializedView(o1, m2)
+			})
+			if !ok {
+				changes = append(changes, &schema.DropObject{O: o1})
+				continue
+			}
+			if m2 := o2.(*MaterializedView); materializedViewChanged(o1, m2) {
+				changes = append(changes, &schema.ModifyObject{From: o1, To: m2})
+			}
 		default:
 			continue // Unsupported object type.
 		}
@@ -881,6 +904,13 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 			if _, ok := from.Object(func(o schema.Object) bool {
 				d2, ok := o.(*DomainType)
 				return ok && sameDomain(o1, d2)
+			}); !ok {
+				changes = append(changes, &schema.AddObject{O: o1})
+			}
+		case *MaterializedView:
+			if _, ok := from.Object(func(o schema.Object) bool {
+				m2, ok := o.(*MaterializedView)
+				return ok && sameMaterializedView(o1, m2)
 			}); !ok {
 				changes = append(changes, &schema.AddObject{O: o1})
 			}
@@ -1206,6 +1236,12 @@ func objectSpec(d *doc, spec *specutil.SchemaSpec, s *schema.Schema) error {
 				return err
 			}
 			d.Domains = append(d.Domains, spec)
+		} else if m, ok := o.(*MaterializedView); ok {
+			spec, err := materializedViewSpec(m)
+			if err != nil {
+				return err
+			}
+			d.Materialized = append(d.Materialized, spec)
 		}
 	}
 	return nil

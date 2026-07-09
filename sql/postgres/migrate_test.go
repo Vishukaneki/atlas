@@ -1907,6 +1907,61 @@ func TestPlanViews(t *testing.T) {
 	require.Equal(t, `CREATE VIEW "public"."v3" WITH (check_option = cascaded) AS SELECT 3`, changes.Changes[2].Reverse)
 }
 
+func TestPlanMaterializedViews(t *testing.T) {
+	s := schema.New("public")
+	id := schema.NewIntColumn("id", "int")
+	add := NewMaterializedView("active_mv", "SELECT id FROM users WHERE active").
+		SetSchema(s).
+		SetComment("active snapshot").
+		AddColumns(id).
+		AddIndexes(&schema.Index{Name: "active_mv_id_idx", Parts: []*schema.IndexPart{{C: id}}})
+	from := NewMaterializedView("search_mv", "SELECT id FROM users").SetSchema(s).AddColumns(schema.NewIntColumn("id", "int"))
+	toID := schema.NewIntColumn("id", "int")
+	to := NewMaterializedView("search_mv", "SELECT id FROM users").
+		SetSchema(s).
+		AddColumns(toID).
+		AddIndexes(&schema.Index{Name: "search_mv_id_idx", Parts: []*schema.IndexPart{{C: toID}}})
+	dropID := schema.NewIntColumn("id", "int")
+	drop := NewMaterializedView("old_mv", "SELECT id FROM old_users").
+		SetSchema(s).
+		AddColumns(dropID).
+		AddIndexes(&schema.Index{Name: "old_mv_id_idx", Parts: []*schema.IndexPart{{C: dropID}}})
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddObject{O: add},
+		&schema.ModifyObject{From: from, To: to},
+		&schema.DropObject{O: drop},
+	})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 5)
+	require.Equal(t, `CREATE MATERIALIZED VIEW "public"."active_mv" AS SELECT id FROM users WHERE active`, plan.Changes[0].Cmd)
+	require.Equal(t, `DROP MATERIALIZED VIEW "public"."active_mv"`, plan.Changes[0].Reverse)
+	require.Equal(t, `COMMENT ON MATERIALIZED VIEW "public"."active_mv" IS 'active snapshot'`, plan.Changes[1].Cmd)
+	require.Equal(t, `CREATE INDEX "active_mv_id_idx" ON "public"."active_mv" ("id")`, plan.Changes[2].Cmd)
+	require.Equal(t, `CREATE INDEX "search_mv_id_idx" ON "public"."search_mv" ("id")`, plan.Changes[3].Cmd)
+	require.Equal(t, `DROP MATERIALIZED VIEW "public"."old_mv"`, plan.Changes[4].Cmd)
+	require.Equal(t, []string{
+		`CREATE MATERIALIZED VIEW "public"."old_mv" AS SELECT id FROM old_users`,
+		`CREATE INDEX "old_mv_id_idx" ON "public"."old_mv" ("id")`,
+	}, plan.Changes[4].Reverse)
+}
+
+func TestPlanMaterializedViewDependencies(t *testing.T) {
+	s := schema.New("public")
+	users := schema.NewTable("users").SetSchema(s).AddColumns(schema.NewIntColumn("id", "int"))
+	base := NewMaterializedView("base_mv", "SELECT id FROM users").SetSchema(s).AddDeps(users)
+	child := NewMaterializedView("child_mv", "SELECT id FROM base_mv").SetSchema(s).AddDeps(base)
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddObject{O: child},
+		&schema.AddObject{O: base},
+		&schema.AddTable{T: users},
+	})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 3)
+	require.Equal(t, `CREATE TABLE "public"."users" ("id" integer NOT NULL)`, plan.Changes[0].Cmd)
+	require.Equal(t, `CREATE MATERIALIZED VIEW "public"."base_mv" AS SELECT id FROM users`, plan.Changes[1].Cmd)
+	require.Equal(t, `CREATE MATERIALIZED VIEW "public"."child_mv" AS SELECT id FROM base_mv`, plan.Changes[2].Cmd)
+}
+
 func TestPlanFunctions(t *testing.T) {
 	s := schema.New("public")
 	changes, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{

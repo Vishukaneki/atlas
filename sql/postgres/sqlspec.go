@@ -25,6 +25,7 @@ type (
 	doc struct {
 		Tables        []*sqlspec.Table    `spec:"table"`
 		Views         []*sqlspec.View     `spec:"view"`
+		Materialized  []*materializedView `spec:"materialized_view"`
 		Functions     []*function         `spec:"function"`
 		Triggers      []*trigger          `spec:"trigger"`
 		Enums         []*enum             `spec:"enum"`
@@ -65,6 +66,17 @@ type (
 		Qualifier string            `spec:",qualifier"`
 		Schema    *schemahcl.Ref    `spec:"schema"`
 		Fields    []*compositeField `spec:"field"`
+		schemahcl.DefaultExtension
+	}
+
+	// materializedView holds a specification for a Postgres materialized view.
+	materializedView struct {
+		Name      string            `spec:",name"`
+		Qualifier string            `spec:",qualifier"`
+		Schema    *schemahcl.Ref    `spec:"schema"`
+		As        cty.Value         `spec:"as"`
+		Columns   []*sqlspec.Column `spec:"column"`
+		Indexes   []*sqlspec.Index  `spec:"index"`
 		schemahcl.DefaultExtension
 	}
 
@@ -167,6 +179,7 @@ func (d *doc) merge(d1 *doc) {
 	d.Enums = append(d.Enums, d1.Enums...)
 	d.Tables = append(d.Tables, d1.Tables...)
 	d.Views = append(d.Views, d1.Views...)
+	d.Materialized = append(d.Materialized, d1.Materialized...)
 	d.Functions = append(d.Functions, d1.Functions...)
 	d.Triggers = append(d.Triggers, d1.Triggers...)
 	d.Domains = append(d.Domains, d1.Domains...)
@@ -223,6 +236,18 @@ func (c *composite) SetQualifier(q string) { c.Qualifier = q }
 // SchemaRef returns the schema reference for the composite.
 func (c *composite) SchemaRef() *schemahcl.Ref { return c.Schema }
 
+// Label returns the defaults label used for the materialized_view resource.
+func (m *materializedView) Label() string { return m.Name }
+
+// QualifierLabel returns the qualifier label used for the materialized_view resource, if any.
+func (m *materializedView) QualifierLabel() string { return m.Qualifier }
+
+// SetQualifier sets the qualifier label used for the materialized_view resource.
+func (m *materializedView) SetQualifier(q string) { m.Qualifier = q }
+
+// SchemaRef returns the schema reference for the materialized view.
+func (m *materializedView) SchemaRef() *schemahcl.Ref { return m.Schema }
+
 // Label returns the defaults label used for the aggregate resource.
 func (a *aggregate) Label() string { return a.Name }
 
@@ -251,6 +276,7 @@ func init() {
 	schemahcl.Register("enum", &enum{})
 	schemahcl.Register("function", &function{})
 	schemahcl.Register("trigger", &trigger{})
+	schemahcl.Register("materialized_view", &materializedView{})
 	schemahcl.Register("domain", &domain{})
 	schemahcl.Register("policy", &policy{})
 	schemahcl.Register("composite", &composite{})
@@ -287,6 +313,9 @@ func (c *Codec) EvalOptions(p *hclparse.Parser, v any, opts *schemahcl.EvalOptio
 			return err
 		}
 		if err := convertFunctions(d.Functions, v); err != nil {
+			return err
+		}
+		if err := convertMaterializedViews(d.Materialized, v); err != nil {
 			return err
 		}
 		if err := convertTriggers(d.Triggers, v); err != nil {
@@ -326,6 +355,9 @@ func (c *Codec) EvalOptions(p *hclparse.Parser, v any, opts *schemahcl.EvalOptio
 			return err
 		}
 		if err := convertFunctions(d.Functions, r); err != nil {
+			return err
+		}
+		if err := convertMaterializedViews(d.Materialized, r); err != nil {
 			return err
 		}
 		if err := convertTriggers(d.Triggers, r); err != nil {
@@ -374,6 +406,9 @@ func (c *Codec) MarshalSpec(v any) ([]byte, error) {
 		if err := specutil.QualifyObjects(d.Views); err != nil {
 			return nil, err
 		}
+		if err := specutil.QualifyObjects(d.Materialized); err != nil {
+			return nil, err
+		}
 		if err := specutil.QualifyObjects(d.Functions); err != nil {
 			return nil, err
 		}
@@ -405,6 +440,7 @@ var (
 	codec = &Codec{
 		State: schemahcl.New(append(specOptions,
 			schemahcl.WithTypes("table.column.type", TypeRegistry.Specs()),
+			schemahcl.WithTypes("materialized_view.column.type", TypeRegistry.Specs()),
 			schemahcl.WithTypes("domain.type", TypeRegistry.Specs()),
 			schemahcl.WithScopedEnums("table.index.type", IndexTypeBTree, IndexTypeBRIN, IndexTypeHash, IndexTypeGIN, IndexTypeGiST, "GiST", IndexTypeSPGiST, "SPGiST"),
 			schemahcl.WithScopedEnums("table.partition.type", PartitionTypeRange, PartitionTypeList, PartitionTypeHash),
@@ -929,6 +965,176 @@ func convertFunctions(specs []*function, r *schema.Realm) error {
 		s.Objects = append(s.Objects, f)
 	}
 	return nil
+}
+
+func convertMaterializedViews(specs []*materializedView, r *schema.Realm) error {
+	bySpec := make(map[*MaterializedView]*materializedView, len(specs))
+	for _, spec := range specs {
+		name, err := specutil.SchemaName(spec.Schema)
+		if err != nil {
+			return fmt.Errorf("cannot extract schema name for materialized view %q: %w", spec.Name, err)
+		}
+		s, ok := r.Schema(name)
+		if !ok {
+			return fmt.Errorf("schema %q not found for materialized view %q", name, spec.Name)
+		}
+		if spec.As == cty.NilVal || spec.As.IsNull() || spec.As.Type() != cty.String {
+			return fmt.Errorf("materialized view %q missing string as expression", spec.Name)
+		}
+		m := NewMaterializedView(spec.Name, spec.As.AsString()).SetSchema(s)
+		t := m.table()
+		for _, c := range spec.Columns {
+			col, err := convertColumn(c, t)
+			if err != nil {
+				return err
+			}
+			t.AddColumns(col)
+		}
+		for _, idx := range spec.Indexes {
+			i, err := convertIndex(idx, t)
+			if err != nil {
+				return err
+			}
+			t.AddIndexes(i)
+		}
+		m.Columns, m.Indexes = t.Columns, t.Indexes
+		if attr, ok := spec.Attr("comment"); ok {
+			c, err := attr.String()
+			if err != nil {
+				return err
+			}
+			m.Attrs = append(m.Attrs, &schema.Comment{Text: c})
+		}
+		s.AddObjects(m)
+		bySpec[m] = spec
+	}
+	for m, spec := range bySpec {
+		if err := convertMaterializedViewDeps(m, spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func convertMaterializedViewDeps(m *MaterializedView, spec *materializedView) error {
+	attr, ok := spec.Attr("depends_on")
+	if !ok {
+		return nil
+	}
+	refs, err := attr.Refs()
+	if err != nil {
+		return fmt.Errorf("expect list of references for attribute materialized_view.%s.depends_on: %w", spec.Name, err)
+	}
+	for i, r := range refs {
+		p, err := r.Path()
+		if err != nil {
+			return fmt.Errorf("extract materialized_view.%s.depends_on references: %w", spec.Name, err)
+		}
+		if len(p) == 0 {
+			return fmt.Errorf("empty reference exists in materialized_view.%s.depends_on[%d]", spec.Name, i)
+		}
+		q, n, err := specutil.RefName(r, p[0].T)
+		if err != nil {
+			return fmt.Errorf("extract %s name from materialized_view.%s.depends_on[%d]: %w", p[0].T, spec.Name, i, err)
+		}
+		s := m.Schema
+		if q != "" {
+			var ok bool
+			if s, ok = m.Schema.Realm.Schema(q); !ok {
+				return fmt.Errorf("schema %q not found for materialized_view.%s.depends_on[%d]", q, spec.Name, i)
+			}
+		}
+		switch p[0].T {
+		case "table":
+			t, ok := s.Table(n)
+			if !ok {
+				return fmt.Errorf("table %q not found for materialized_view.%s.depends_on[%d]", n, spec.Name, i)
+			}
+			m.AddDeps(t)
+		case "view":
+			v, ok := s.View(n)
+			if !ok {
+				return fmt.Errorf("view %q not found for materialized_view.%s.depends_on[%d]", n, spec.Name, i)
+			}
+			m.AddDeps(v)
+		case "materialized_view":
+			v, ok := findMaterializedView(s, n)
+			if !ok {
+				return fmt.Errorf("materialized view %q not found for materialized_view.%s.depends_on[%d]", n, spec.Name, i)
+			}
+			m.AddDeps(v)
+		case "function":
+			o, ok := s.Object(func(o schema.Object) bool {
+				f, ok := o.(*Function)
+				return ok && f.Name == n
+			})
+			if !ok {
+				return fmt.Errorf("function %q not found for materialized_view.%s.depends_on[%d]", n, spec.Name, i)
+			}
+			m.AddDeps(o)
+		}
+	}
+	return nil
+}
+
+func materializedViewSpec(m *MaterializedView) (*materializedView, error) {
+	spec := &materializedView{
+		Name:    m.Name,
+		As:      cty.StringVal(m.Def),
+		Columns: make([]*sqlspec.Column, 0, len(m.Columns)),
+		Indexes: make([]*sqlspec.Index, 0, len(m.Indexes)),
+	}
+	if m.Schema != nil {
+		spec.Schema = specutil.SchemaRef(m.Schema.Name)
+	}
+	if c := (schema.Comment{}); sqlx.Has(m.Attrs, &c) {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
+	}
+	for _, c := range m.Columns {
+		col, err := tableColumnSpec(c, m.table())
+		if err != nil {
+			return nil, err
+		}
+		spec.Columns = append(spec.Columns, col)
+	}
+	for _, idx := range m.Indexes {
+		i, err := indexSpec(idx)
+		if err != nil {
+			return nil, err
+		}
+		spec.Indexes = append(spec.Indexes, i)
+	}
+	if attr := materializedViewDeps(m); attr != nil {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, attr)
+	}
+	return spec, nil
+}
+
+func materializedViewDeps(m *MaterializedView) *schemahcl.Attr {
+	var refs []*schemahcl.Ref
+	for _, dep := range m.Deps {
+		switch dep := dep.(type) {
+		case *schema.Table:
+			refs = append(refs, schemahcl.BuildRef([]schemahcl.PathIndex{{T: "table", V: refPath(m.Schema, dep.Schema, dep.Name)}}))
+		case *schema.View:
+			refs = append(refs, schemahcl.BuildRef([]schemahcl.PathIndex{{T: "view", V: refPath(m.Schema, dep.Schema, dep.Name)}}))
+		case *MaterializedView:
+			refs = append(refs, schemahcl.BuildRef([]schemahcl.PathIndex{{T: "materialized_view", V: refPath(m.Schema, dep.Schema, dep.Name)}}))
+		case *Function:
+			refs = append(refs, schemahcl.BuildRef([]schemahcl.PathIndex{{T: "function", V: refPath(m.Schema, dep.Schema, dep.Name)}}))
+		}
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	return schemahcl.RefsAttr("depends_on", refs...)
+}
+
+func refPath(base, s *schema.Schema, name string) []string {
+	if base != nil && s != nil && base.Name != s.Name {
+		return []string{s.Name, name}
+	}
+	return []string{name}
 }
 
 func functionSpec(f *Function) *function {

@@ -1,8 +1,8 @@
 # Postgres Driver Support Documentation
 
-This document explains the production-grade view, function, sequence, trigger, and domain support added to the Postgres driver path. It focuses on how these objects move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
+This document explains the production-grade view, materialized view, function, sequence, trigger, and domain support added to the Postgres driver path. It focuses on how these objects move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
 
-The current implemented scope is ordinary Postgres views, ordinary Postgres functions, standalone Postgres sequences, ordinary table/view triggers, and standalone Postgres domains. Extensions, procedures, and ownership/permission handling are separate follow-up areas.
+The current implemented scope is ordinary Postgres views, materialized views, ordinary Postgres functions, standalone Postgres sequences, ordinary table/view triggers, and standalone Postgres domains. Extensions, procedures, refresh policy, and ownership/permission handling are separate follow-up areas.
 
 ## Scope
 
@@ -26,6 +26,13 @@ Implemented:
 - Dev database normalization support for creating views in dev schemas.
 - Exclusion support for views.
 - Tests for inspect, diff, migration planning, and SQLSpec round trips.
+- Driver-specific Postgres materialized view objects:
+  - inspection through `InspectViews`
+  - column and index inspection
+  - diff through `AddObject`, `DropObject`, and `ModifyObject`
+  - migration planning through `CREATE MATERIALIZED VIEW`, `DROP MATERIALIZED VIEW`, and index DDL
+  - SQLSpec/HCL `materialized_view` blocks
+  - dependency ordering with tables, views, functions, and other materialized views
 - Driver-specific Postgres function objects:
   - inspection through `InspectFuncs`
   - diff through `AddObject`, `DropObject`, and `ModifyObject`
@@ -56,7 +63,7 @@ Implemented:
 
 Not implemented in this pass:
 
-- Materialized views.
+- Materialized view refresh policy.
 - View ownership, grants, and privileges.
 - Procedures.
 - Function ownership, grants, privileges, support functions, leakproof, and transforms.
@@ -1113,6 +1120,124 @@ Create order:
 
 Drop order is reversed where dependencies require it.
 
+## Materialized View Support
+
+Materialized views are modeled as Postgres-specific schema objects, not as ordinary `schema.View` values.
+
+Reason:
+
+- ordinary views do not own indexes
+- Postgres materialized views can own indexes
+- `schema.Index` is table-shaped, so the Postgres driver uses an internal table carrier for matview indexes without changing the core schema API
+
+The core model is:
+
+```go
+type MaterializedView struct {
+    Name    string
+    Schema  *schema.Schema
+    Def     string
+    Columns []*schema.Column
+    Indexes []*schema.Index
+    Attrs   []schema.Attr
+    Deps    []schema.Object
+}
+```
+
+### Materialized View Inspection
+
+Materialized view inspection is wired through `schema.InspectViews`.
+
+Inspection reads:
+
+- `pg_class` with `relkind = 'm'`
+- `pg_namespace`
+- `pg_get_viewdef`
+- `obj_description`
+- existing column inspection for matview columns
+- existing index inspection for matview indexes
+- `pg_depend`/`pg_rewrite` for dependencies
+
+Extension-owned materialized views are skipped through the same `pg_depend deptype = 'e'` pattern used for views and tables.
+
+### Materialized View Diff Flow
+
+Materialized views are diffed as schema objects.
+
+Behavior:
+
+- exists only in desired state: `schema.AddObject`
+- exists only in current state: `schema.DropObject`
+- definition, columns, indexes, or comments changed: `schema.ModifyObject`
+
+Index-only changes are planned as index DDL. Definition changes are planned as drop plus create because Postgres does not support `CREATE OR REPLACE MATERIALIZED VIEW`.
+
+### Materialized View Migration Flow
+
+Create:
+
+```sql
+CREATE MATERIALIZED VIEW "public"."active_mv" AS SELECT id FROM users WHERE active
+```
+
+Create index:
+
+```sql
+CREATE INDEX "active_mv_id_idx" ON "public"."active_mv" ("id")
+```
+
+Drop:
+
+```sql
+DROP MATERIALIZED VIEW "public"."active_mv"
+```
+
+Comments:
+
+```sql
+COMMENT ON MATERIALIZED VIEW "public"."active_mv" IS 'active snapshot'
+```
+
+Refresh behavior is intentionally not part of schema migration in this pass. Atlas should not assume whether a matview should be refreshed immediately, concurrently, manually, or by application orchestration.
+
+### Materialized View HCL Shape
+
+```hcl
+schema "public" {}
+
+table "users" {
+  schema = schema.public
+  column "id" {
+    type = int
+  }
+}
+
+materialized_view "active_mv" {
+  schema     = schema.public
+  as         = "SELECT id FROM users WHERE active"
+  comment    = "active snapshot"
+  depends_on = [table.users]
+
+  column "id" {
+    type = int
+  }
+
+  index "active_mv_id_idx" {
+    columns = [column.id]
+  }
+}
+```
+
+### Materialized View Dependency Ordering
+
+Create order is dependency-aware:
+
+1. referenced tables/views/functions/materialized views
+2. materialized view
+3. materialized view indexes
+
+Drop order is reversed where dependencies require it.
+
 ## Trigger Support
 
 Triggers are modeled as table-owned schema elements and top-level HCL resources.
@@ -1233,16 +1358,15 @@ The field is named `each` instead of `for_each` because `for_each` is reserved b
 
 ### Materialized Views
 
-Materialized views are not included yet.
+Materialized views now cover ordinary DDL, comments, columns, indexes, inspection, diffing, migration planning, HCL, and dependency ordering.
 
-Postgres stores them as `pg_class.relkind = 'm'`, while this implementation only inspects `relkind = 'v'`.
+Still not modeled:
 
-Adding materialized views should probably use either:
-
-- a separate `schema.MaterializedView` type, or
-- a view attribute that clearly changes planning behavior.
-
-The planner would need `CREATE MATERIALIZED VIEW`, `DROP MATERIALIZED VIEW`, and refresh-related decisions.
+- refresh policy
+- `WITH [NO] DATA`
+- storage parameters and tablespace
+- ownership and privileges
+- rename inference
 
 ### View Attributes
 
@@ -1258,7 +1382,7 @@ Other future view attributes, if needed, should follow the same path: inspect, s
 
 Inspected objects populate dependencies from Postgres catalogs where the relationship is directly exposed:
 
-- views to tables/views/functions through `pg_rewrite` and `pg_depend`
+- views/materialized views to tables/views/materialized views/functions through `pg_rewrite` and `pg_depend`
 - functions to known types/functions through `pg_depend`
 - triggers to their table and execute function through `pg_trigger`
 

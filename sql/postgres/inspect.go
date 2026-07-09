@@ -66,8 +66,17 @@ func (i *inspect) InspectRealm(ctx context.Context, opts *schema.InspectRealmOpt
 			if err := i.views(ctx, r); err != nil {
 				return nil, err
 			}
+			if err := i.materializedViews(ctx, r); err != nil {
+				return nil, err
+			}
 			for _, s := range schemas {
 				if err := i.viewColumns(ctx, s); err != nil {
+					return nil, err
+				}
+				if err := i.materializedViewColumns(ctx, s); err != nil {
+					return nil, err
+				}
+				if err := i.materializedViewIndexes(ctx, s); err != nil {
 					return nil, err
 				}
 			}
@@ -167,7 +176,16 @@ func (i *inspect) InspectSchema(ctx context.Context, name string, opts *schema.I
 		if err := i.views(ctx, r); err != nil {
 			return nil, err
 		}
+		if err := i.materializedViews(ctx, r); err != nil {
+			return nil, err
+		}
 		if err := i.viewColumns(ctx, r.Schemas[0]); err != nil {
+			return nil, err
+		}
+		if err := i.materializedViewColumns(ctx, r.Schemas[0]); err != nil {
+			return nil, err
+		}
+		if err := i.materializedViewIndexes(ctx, r.Schemas[0]); err != nil {
 			return nil, err
 		}
 	}
@@ -307,6 +325,37 @@ func (i *inspect) views(ctx context.Context, realm *schema.Realm) error {
 			}
 			v.Attrs = append(v.Attrs, o)
 		}
+	}
+	return rows.Err()
+}
+
+func (i *inspect) materializedViews(ctx context.Context, realm *schema.Realm) error {
+	var args []any
+	for _, s := range realm.Schemas {
+		args = append(args, s.Name)
+	}
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(materializedViewsQuery, nArgs(0, len(args))), args...)
+	if err != nil {
+		return fmt.Errorf("postgres: querying materialized views: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			vSchema, name, def string
+			comment            sql.NullString
+		)
+		if err := rows.Scan(&vSchema, &name, &def, &comment); err != nil {
+			return fmt.Errorf("postgres: scanning materialized view: %w", err)
+		}
+		s, ok := realm.Schema(vSchema)
+		if !ok {
+			return fmt.Errorf("schema %q was not found in realm", vSchema)
+		}
+		m := NewMaterializedView(name, def).SetSchema(s)
+		if comment.Valid {
+			m.SetComment(comment.String)
+		}
+		s.AddObjects(m)
 	}
 	return rows.Err()
 }
@@ -505,7 +554,7 @@ func (i *inspect) dependencies(ctx context.Context, realm *schema.Realm, mode sc
 func (i *inspect) viewDeps(ctx context.Context, realm *schema.Realm) error {
 	args := make([]any, 0, len(realm.Schemas))
 	for _, s := range realm.Schemas {
-		if len(s.Views) > 0 {
+		if len(s.Views) > 0 || len(materializedViewNames(s)) > 0 {
 			args = append(args, s.Name)
 		}
 	}
@@ -529,12 +578,16 @@ func (i *inspect) viewDeps(ctx context.Context, realm *schema.Realm) error {
 		if !ok {
 			return fmt.Errorf("schema %q was not found in realm", vSchema)
 		}
-		v, ok := s.View(vName)
-		if !ok {
+		var addDep func(schema.Object)
+		if v, ok := s.View(vName); ok {
+			addDep = func(dep schema.Object) { v.Deps = appendDep(v.Deps, dep) }
+		} else if m, ok := findMaterializedView(s, vName); ok {
+			addDep = func(dep schema.Object) { m.Deps = appendDep(m.Deps, dep) }
+		} else {
 			return fmt.Errorf("view %q was not found in schema %q", vName, vSchema)
 		}
 		if dep := resolveDependency(realm, refSchema, refName, refKind, refRelKind.String, refFuncArgs.String); dep != nil {
-			v.Deps = appendDep(v.Deps, dep)
+			addDep(dep)
 		}
 	}
 	return rows.Err()
@@ -598,6 +651,12 @@ func resolveDependency(realm *schema.Realm, refSchema, refName, refKind, refType
 			}
 			return nil
 		}
+		if refType == "m" {
+			if m, ok := findMaterializedView(s, refName); ok {
+				return m
+			}
+			return nil
+		}
 		if t, ok := s.Table(refName); ok {
 			return t
 		}
@@ -655,6 +714,81 @@ func (i *inspect) viewColumns(ctx context.Context, s *schema.Schema) error {
 	return rows.Err()
 }
 
+func (i *inspect) materializedViewColumns(ctx context.Context, s *schema.Schema) error {
+	names := materializedViewNames(s)
+	if len(names) == 0 {
+		return nil
+	}
+	rows, err := i.querySchemaObjects(ctx, columnsQuery, s, names)
+	if err != nil {
+		return fmt.Errorf("postgres: querying schema %q materialized view columns: %w", s.Name, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := i.addColumnTo(s, rows, func(name string) (func(*schema.Column), error) {
+			m, ok := findMaterializedView(s, name)
+			if !ok {
+				return nil, fmt.Errorf("materialized view %q was not found in schema", name)
+			}
+			return func(c *schema.Column) { m.AddColumns(c) }, nil
+		}); err != nil {
+			return fmt.Errorf("postgres: %w", err)
+		}
+	}
+	return rows.Err()
+}
+
+func (i *inspect) materializedViewIndexes(ctx context.Context, s *schema.Schema) error {
+	names := materializedViewNames(s)
+	if len(names) == 0 {
+		return nil
+	}
+	rows, err := i.querySchemaObjects(ctx, i.indexesQuery(), s, names)
+	if err != nil {
+		return fmt.Errorf("postgres: querying schema %q materialized view indexes: %w", s.Name, err)
+	}
+	defer rows.Close()
+	if err := i.addIndexes(s, rows, queryScope{
+		hasT: func(name string) bool {
+			_, ok := findMaterializedView(s, name)
+			return ok
+		},
+		setPK: func(name string, _ *schema.Index) error {
+			return fmt.Errorf("postgres: materialized view %q cannot have a primary key", name)
+		},
+		addIndex: func(name string, idx *schema.Index) error {
+			if m, ok := findMaterializedView(s, name); ok {
+				m.AddIndexes(idx)
+				return nil
+			}
+			return fmt.Errorf("postgres: materialized view %q for index was not found in schema", name)
+		},
+		column: func(tv, name string) (*schema.Column, bool) {
+			if m, ok := findMaterializedView(s, tv); ok {
+				for _, c := range m.Columns {
+					if c.Name == name {
+						return c, true
+					}
+				}
+			}
+			return nil, false
+		},
+	}); err != nil {
+		return err
+	}
+	return rows.Err()
+}
+
+func materializedViewNames(s *schema.Schema) []string {
+	names := make([]string, 0)
+	for _, o := range s.Objects {
+		if m, ok := o.(*MaterializedView); ok {
+			names = append(names, m.Name)
+		}
+	}
+	return names
+}
+
 // columns queries and appends the columns of the given table.
 func (i *inspect) columns(ctx context.Context, s *schema.Schema) error {
 	query := columnsQuery
@@ -676,6 +810,23 @@ func (i *inspect) columns(ctx context.Context, s *schema.Schema) error {
 
 // addColumn scans the current row and adds a new column from it to the scope (table or view).
 func (i *inspect) addColumn(s *schema.Schema, rows *sql.Rows, view bool) (err error) {
+	return i.addColumnTo(s, rows, func(name string) (func(*schema.Column), error) {
+		if view {
+			v, ok := s.View(name)
+			if !ok {
+				return nil, fmt.Errorf("view %q was not found in schema", name)
+			}
+			return func(c *schema.Column) { v.AddColumns(c) }, nil
+		}
+		t, ok := s.Table(name)
+		if !ok {
+			return nil, fmt.Errorf("table %q was not found in schema", name)
+		}
+		return func(c *schema.Column) { t.AddColumns(c) }, nil
+	})
+}
+
+func (i *inspect) addColumnTo(s *schema.Schema, rows *sql.Rows, target func(string) (func(*schema.Column), error)) (err error) {
 	var (
 		typid, typelem, maxlen, precision, timeprecision, scale, seqstart, seqinc, seqlast, attnum                                 sql.NullInt64
 		table, name, typ, fmtype, nullable, defaults, identity, genidentity, genexpr, charset, collate, comment, typtype, interval sql.NullString
@@ -686,19 +837,9 @@ func (i *inspect) addColumn(s *schema.Schema, rows *sql.Rows, view bool) (err er
 	); err != nil {
 		return err
 	}
-	var addColumn func(*schema.Column)
-	if view {
-		v, ok := s.View(table.String)
-		if !ok {
-			return fmt.Errorf("view %q was not found in schema", table.String)
-		}
-		addColumn = func(c *schema.Column) { v.AddColumns(c) }
-	} else {
-		t, ok := s.Table(table.String)
-		if !ok {
-			return fmt.Errorf("table %q was not found in schema", table.String)
-		}
-		addColumn = func(c *schema.Column) { t.AddColumns(c) }
+	addColumn, err := target(table.String)
+	if err != nil {
+		return err
 	}
 	c := &schema.Column{
 		Name: name.String,
@@ -886,9 +1027,9 @@ func (i *inspect) inspectDomains(ctx context.Context, r *schema.Realm) error {
 	for rows.Next() {
 		var (
 			schemaName, name, typ string
-			notNull              bool
-			def, comment         sql.NullString
-			checkName, checkExpr sql.NullString
+			notNull               bool
+			def, comment          sql.NullString
+			checkName, checkExpr  sql.NullString
 		)
 		if err := rows.Scan(&schemaName, &name, &typ, &notNull, &def, &comment, &checkName, &checkExpr); err != nil {
 			return fmt.Errorf("postgres: scanning domain: %w", err)
@@ -2238,6 +2379,23 @@ WHERE
 ORDER BY
 	n.nspname, c.relname
 `
+	materializedViewsQuery = `
+SELECT
+	n.nspname AS view_schema,
+	c.relname AS view_name,
+	pg_get_viewdef(c.oid, true) AS view_definition,
+	pg_catalog.obj_description(c.oid, 'pg_class') AS comment
+FROM
+	pg_catalog.pg_class AS c
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+	LEFT JOIN pg_depend AS d ON d.classid = 'pg_catalog.pg_class'::regclass::oid AND d.objid = c.oid AND d.deptype = 'e'
+WHERE
+	c.relkind = 'm'
+	AND n.nspname IN (%s)
+	AND d.objid IS NULL
+ORDER BY
+	n.nspname, c.relname
+`
 	viewDepsQuery = `
 SELECT
 	vn.nspname AS view_schema,
@@ -2260,11 +2418,11 @@ FROM
 	LEFT JOIN pg_catalog.pg_proc AS p ON d.refclassid = 'pg_catalog.pg_proc'::regclass::oid AND d.refobjid = p.oid
 	LEFT JOIN pg_catalog.pg_namespace AS pn ON pn.oid = p.pronamespace
 WHERE
-	vc.relkind = 'v'
+	vc.relkind IN ('v', 'm')
 	AND vn.nspname IN (%s)
 	AND d.deptype IN ('n', 'a')
 	AND d.refobjid <> vc.oid
-	AND (rc.relkind IN ('r', 'p', 'f', 'v') OR p.oid IS NOT NULL)
+	AND (rc.relkind IN ('r', 'p', 'f', 'v', 'm') OR p.oid IS NOT NULL)
 ORDER BY
 	vn.nspname, vc.relname, ref_kind, ref_schema, ref_name
 `

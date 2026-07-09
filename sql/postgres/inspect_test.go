@@ -25,6 +25,7 @@ var (
 	queryDomains      = sqltest.Escape(fmt.Sprintf(domainsQuery, "$1"))
 	queryTables       = sqltest.Escape(fmt.Sprintf(tablesQuery, "$1"))
 	queryViews        = sqltest.Escape(fmt.Sprintf(viewsQuery, "$1"))
+	queryMatViews     = sqltest.Escape(fmt.Sprintf(materializedViewsQuery, "$1"))
 	queryViewDeps     = sqltest.Escape(fmt.Sprintf(viewDepsQuery, "$1"))
 	queryViewColumns  = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2, $3"))
 	queryFunctions    = sqltest.Escape(fmt.Sprintf(functionsQuery, "$1"))
@@ -521,7 +522,7 @@ func TestDriver_InspectSchema(t *testing.T) {
 	db, m, err := sqlmock.New()
 	require.NoError(t, err)
 	mk := mock{m}
-	mk.version("130000")
+	mk.version("150000")
 	drv, err := Open(db)
 	require.NoError(t, err)
 	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= CURRENT_SCHEMA()"))).
@@ -570,6 +571,9 @@ func TestDriver_InspectViews(t *testing.T) {
  public      | active_users | SELECT * FROM users     | active users | {security_barrier=true,check_option=local}
  public      | user_names   | SELECT name FROM users  |              |
 `))
+	m.ExpectQuery(queryMatViews).
+		WithArgs("public").
+		WillReturnRows(sqlmock.NewRows([]string{"view_schema", "view_name", "view_definition", "comment"}))
 	m.ExpectQuery(queryViewColumns).
 		WithArgs("public", "active_users", "user_names").
 		WillReturnRows(sqltest.Rows(`
@@ -600,6 +604,60 @@ func TestDriver_InspectViews(t *testing.T) {
 		))
 		return r.Schemas[0]
 	}(), s)
+}
+
+func TestDriver_InspectMaterializedViews(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	mk := mock{m}
+	mk.version("150000")
+	drv, err := Open(db)
+	require.NoError(t, err)
+	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ schema_name | comment
+-------------+---------
+ public      | nil
+`))
+	m.ExpectQuery(queryViews).
+		WithArgs("public").
+		WillReturnRows(sqlmock.NewRows([]string{"view_schema", "view_name", "view_definition", "comment", "options"}))
+	m.ExpectQuery(queryMatViews).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ view_schema | view_name | view_definition                       | comment
+-------------+-----------+---------------------------------------+----------------
+ public      | active_mv | SELECT id FROM users WHERE active     | active snapshot
+`))
+	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(columnsQuery, "$2"))).
+		WithArgs("public", "active_mv").
+		WillReturnRows(sqltest.Rows(`
+ table_name | column_name | data_type | format_type | is_nullable | column_default | character_maximum_length | numeric_precision | datetime_precision | numeric_scale | interval_type | character_set_name | collation_name | is_identity | identity_start | identity_increment | identity_last | identity_generation | generation_expression | comment | typtype | typelem | oid | attnum
+------------+-------------+-----------+-------------+-------------+----------------+--------------------------+-------------------+--------------------+---------------+---------------+--------------------+----------------+-------------+----------------+--------------------+---------------+---------------------+-----------------------+---------+---------+---------+-----+-------
+ active_mv  | id          | integer   | int4        | NO          |                |                          |                32 |                    |             0 |               |                    |                | NO          |                |                    |               |                     |                       |         | b       |         |  23 |      1
+`))
+	m.ExpectQuery(queryIndexes).
+		WithArgs("public", "active_mv").
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "index_name", "index_type", "column_name", "included", "primary", "unique", "opexpr", "constraints", "predicate", "expression", "desc", "nulls_first", "nulls_last", "comment", "options", "opclass_name", "opclass_schema", "opclass_default", "opclass_params", "indnullsnotdistinct"}).
+			AddRow("active_mv", "active_mv_id_idx", "btree", "id", false, false, false, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, nil, false))
+	m.ExpectQuery(queryViewDeps).
+		WithArgs("public").
+		WillReturnRows(sqlmock.NewRows([]string{"view_schema", "view_name", "ref_schema", "ref_name", "ref_kind", "ref_relkind", "ref_function_arguments"}))
+	s, err := drv.InspectSchema(context.Background(), "public", &schema.InspectOptions{
+		Mode: schema.InspectSchemas | schema.InspectViews,
+	})
+	require.NoError(t, err)
+	require.Len(t, s.Objects, 1)
+	mv := s.Objects[0].(*MaterializedView)
+	require.Equal(t, "active_mv", mv.Name)
+	require.Equal(t, "SELECT id FROM users WHERE active", mv.Def)
+	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "active snapshot"}}, mv.Attrs)
+	require.Len(t, mv.Columns, 1)
+	require.Equal(t, "id", mv.Columns[0].Name)
+	require.Len(t, mv.Indexes, 1)
+	require.Equal(t, "active_mv_id_idx", mv.Indexes[0].Name)
+	require.Same(t, mv.Columns[0], mv.Indexes[0].Parts[0].C)
 }
 
 func TestDriver_InspectFuncs(t *testing.T) {

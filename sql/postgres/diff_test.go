@@ -727,6 +727,26 @@ func TestDiff_ViewDiff(t *testing.T) {
 	}, changes)
 }
 
+func TestDiff_MaterializedViews(t *testing.T) {
+	from := schema.New("public").AddObjects(
+		NewMaterializedView("dropped", "SELECT 1"),
+		NewMaterializedView("modified", "SELECT 1"),
+		NewMaterializedView("unchanged", "SELECT 1"),
+	)
+	to := schema.New("public").AddObjects(
+		NewMaterializedView("modified", "SELECT 2"),
+		NewMaterializedView("unchanged", "SELECT 1"),
+		NewMaterializedView("added", "SELECT 1"),
+	)
+	changes, err := DefaultDiff.SchemaDiff(from, to)
+	require.NoError(t, err)
+	require.EqualValues(t, []schema.Change{
+		&schema.DropObject{O: from.Objects[0]},
+		&schema.ModifyObject{From: from.Objects[1], To: to.Objects[0]},
+		&schema.AddObject{O: to.Objects[2]},
+	}, changes)
+}
+
 func TestDiff_TriggerDiff(t *testing.T) {
 	fn := &Function{Name: "touch_user", Schema: schema.New("public")}
 	fromUsers := schema.NewTable("users").AddTriggers(

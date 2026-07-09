@@ -1126,43 +1126,49 @@ func (s *state) alterEnum(modify *schema.ModifyObject) error {
 
 func (s *state) addIndexes(src schema.Change, t *schema.Table, adds ...*schema.AddIndex) error {
 	for _, add := range adds {
-		b, idx := s.Build("CREATE"), add.I
-		if idx.Unique {
-			b.P("UNIQUE")
-		}
-		b.P("INDEX")
-		if sqlx.Has(add.Extra, &Concurrently{}) {
-			b.P("CONCURRENTLY")
-		}
-		if idx.Name != "" {
-			b.Ident(idx.Name)
-		}
-		b.P("ON").Table(t)
-		if err := s.index(b, idx); err != nil {
+		cmd, reverse, err := s.createDropIndex(t, add)
+		if err != nil {
 			return err
 		}
 		s.append(&migrate.Change{
-			Cmd:     b.String(),
+			Cmd:     cmd,
 			Source:  src,
-			Comment: fmt.Sprintf("create index %q to table: %q", idx.Name, t.Name),
-			Reverse: func() string {
-				b := s.Build("DROP INDEX")
-				if sqlx.Has(add.Extra, &Concurrently{}) {
-					b.P("CONCURRENTLY")
-				}
-				// Unlike MySQL, the DROP command is not attached to ALTER TABLE.
-				// Therefore, we print indexes with their qualified name, because
-				// the connection that executes the statements may not be attached
-				// to this schema.
-				if t.Schema != nil {
-					b.WriteString(s.schemaPrefix(t.Schema))
-				}
-				b.Ident(idx.Name)
-				return b.String()
-			}(),
+			Comment: fmt.Sprintf("create index %q to table: %q", add.I.Name, t.Name),
+			Reverse: reverse,
 		})
 	}
 	return nil
+}
+
+func (s *state) createDropIndex(t *schema.Table, add *schema.AddIndex) (string, string, error) {
+	b, idx := s.Build("CREATE"), add.I
+	if idx.Unique {
+		b.P("UNIQUE")
+	}
+	b.P("INDEX")
+	if sqlx.Has(add.Extra, &Concurrently{}) {
+		b.P("CONCURRENTLY")
+	}
+	if idx.Name != "" {
+		b.Ident(idx.Name)
+	}
+	b.P("ON").Table(t)
+	if err := s.index(b, idx); err != nil {
+		return "", "", err
+	}
+	drop := s.Build("DROP INDEX")
+	if sqlx.Has(add.Extra, &Concurrently{}) {
+		drop.P("CONCURRENTLY")
+	}
+	// Unlike MySQL, the DROP command is not attached to ALTER TABLE.
+	// Therefore, we print indexes with their qualified name, because
+	// the connection that executes the statements may not be attached
+	// to this schema.
+	if t.Schema != nil {
+		drop.WriteString(s.schemaPrefix(t.Schema))
+	}
+	drop.Ident(idx.Name)
+	return b.String(), drop.String(), nil
 }
 
 func (s *state) column(b *sqlx.Builder, c *schema.Column) error {
