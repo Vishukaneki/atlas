@@ -107,8 +107,13 @@ type (
 		Name      string         `spec:",name"`
 		Qualifier string         `spec:",qualifier"`
 		Schema    *schemahcl.Ref `spec:"schema"`
-		// Type, Start, Increment, Min, Max, Cache, Cycle
-		// are optionally added to the sequence definition.
+		Type      string         `spec:"type,omitempty"`
+		Start     cty.Value      `spec:"start"`
+		Increment cty.Value      `spec:"increment"`
+		Min       cty.Value      `spec:"min"`
+		Max       cty.Value      `spec:"max"`
+		Cache     cty.Value      `spec:"cache"`
+		Cycle     bool           `spec:"cycle,omitempty"`
 		schemahcl.DefaultExtension
 		Range *hcl.Range `spec:",range"`
 	}

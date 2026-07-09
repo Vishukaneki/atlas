@@ -951,6 +951,38 @@ func functionSpec(f *Function) *function {
 	return spec
 }
 
+func sequenceSpec(s *Sequence) (*sqlspec.Sequence, error) {
+	spec := &sqlspec.Sequence{Name: s.Name}
+	if s.Schema != nil {
+		spec.Schema = specutil.SchemaRef(s.Schema.Name)
+	}
+	if sequenceTypeName(s) != TypeBigInt {
+		spec.Type = sequenceTypeName(s)
+	}
+	if sequenceStart(s) != defaultSeqStart {
+		spec.Start = cty.NumberIntVal(s.Start)
+	}
+	if sequenceIncrement(s) != defaultSeqIncrement {
+		spec.Increment = cty.NumberIntVal(s.Increment)
+	}
+	if s.Min != nil && *s.Min != sequenceMin(&Sequence{Type: s.Type, Increment: s.Increment}) {
+		spec.Min = cty.NumberIntVal(*s.Min)
+	}
+	if s.Max != nil && *s.Max != sequenceMax(&Sequence{Type: s.Type, Increment: s.Increment}) {
+		spec.Max = cty.NumberIntVal(*s.Max)
+	}
+	if sequenceCache(s) != defaultSeqCache {
+		spec.Cache = cty.NumberIntVal(s.Cache)
+	}
+	if s.Cycle {
+		spec.Cycle = true
+	}
+	if c := (schema.Comment{}); sqlx.Has(s.Attrs, &c) {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
+	}
+	return spec, nil
+}
+
 func optionalFloat(v cty.Value) (float64, bool, error) {
 	if v == cty.NilVal || v.IsNull() {
 		return 0, false, nil
@@ -960,6 +992,17 @@ func optionalFloat(v cty.Value) (float64, bool, error) {
 	}
 	f, _ := v.AsBigFloat().Float64()
 	return f, true, nil
+}
+
+func optionalInt64(v cty.Value) (int64, bool, error) {
+	if v == cty.NilVal || v.IsNull() {
+		return 0, false, nil
+	}
+	if v.Type() != cty.Number {
+		return 0, false, fmt.Errorf("expected number, got %s", v.Type().FriendlyName())
+	}
+	i, _ := v.AsBigFloat().Int64()
+	return i, true, nil
 }
 
 func convertTriggers(specs []*trigger, r *schema.Realm) error {

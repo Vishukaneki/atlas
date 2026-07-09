@@ -28,6 +28,7 @@ var (
 	queryViewColumns  = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2, $3"))
 	queryFunctions    = sqltest.Escape(fmt.Sprintf(functionsQuery, "$1"))
 	queryFunctionDeps = sqltest.Escape(fmt.Sprintf(functionDepsQuery, "$1"))
+	querySequences    = sqltest.Escape(fmt.Sprintf(sequencesQuery, "$1"))
 	queryTriggers     = sqltest.Escape(fmt.Sprintf(triggersQuery, "$1"))
 	queryChecks       = sqltest.Escape(fmt.Sprintf(checksQuery, "$2"))
 	queryColumns      = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2"))
@@ -353,7 +354,7 @@ users        | users_check1       | (((c2 + c1) + c3) > 10) | c3          | {2,1
 			mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
 				WithArgs("public").
 				WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  public      | nil
 `))
@@ -376,7 +377,7 @@ func TestDriver_InspectPartitionedTable(t *testing.T) {
 	require.NoError(t, err)
 	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= CURRENT_SCHEMA()"))).
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  public      | nil
 `))
@@ -453,7 +454,7 @@ func TestDriver_InspectCRDBSchema(t *testing.T) {
 	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
 		WithArgs("public").
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  public      | nil
 `))
@@ -519,7 +520,7 @@ func TestDriver_InspectSchema(t *testing.T) {
 	require.NoError(t, err)
 	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= CURRENT_SCHEMA()"))).
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  test        | boring
 `))
@@ -551,7 +552,7 @@ func TestDriver_InspectViews(t *testing.T) {
 	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
 		WithArgs("public").
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  public      | nil
 `))
@@ -605,7 +606,7 @@ func TestDriver_InspectFuncs(t *testing.T) {
 	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
 		WithArgs("public").
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  public      | nil
 `))
@@ -639,6 +640,50 @@ func TestDriver_InspectFuncs(t *testing.T) {
 			Parallel:   "SAFE",
 			Set:        []FunctionSet{{Name: "search_path", Value: "public"}},
 			Attrs:      []schema.Attr{&schema.Comment{Text: "adds one"}},
+		}))
+		return r.Schemas[0]
+	}(), s)
+}
+
+func TestDriver_InspectSequences(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	mk := mock{m}
+	mk.version("130000")
+	drv, err := Open(db)
+	require.NoError(t, err)
+	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ schema_name | comment
+-------------+---------
+ public      | nil
+`))
+	m.ExpectQuery(querySequences).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ sequence_schema | sequence_name | data_type | start_value | min_value | max_value | increment_by | cache_size | cycle | comment
+-----------------+---------------+-----------+-------------+-----------+-----------+--------------+------------+-------+----------------
+ public          | order_seq     | integer   |          10 |         2 |       100 |            5 |          3 | true  | order numbers
+`))
+	s, err := drv.InspectSchema(context.Background(), "public", &schema.InspectOptions{
+		Mode: schema.InspectSchemas | schema.InspectObjects,
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, func() *schema.Schema {
+		s := schema.New("public")
+		min, max := int64(2), int64(100)
+		r := schema.NewRealm(s.AddObjects(&Sequence{
+			Name:      "order_seq",
+			Schema:    s,
+			Type:      &schema.IntegerType{T: "integer"},
+			Start:     10,
+			Increment: 5,
+			Min:       &min,
+			Max:       &max,
+			Cache:     3,
+			Cycle:     true,
+			Attrs:     []schema.Attr{&schema.Comment{Text: "order numbers"}},
 		}))
 		return r.Schemas[0]
 	}(), s)
@@ -732,7 +777,7 @@ func TestDriver_Realm(t *testing.T) {
 `))
 	mk.ExpectQuery(sqltest.Escape(schemasQuery)).
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  test        | nil
  public      | nil
@@ -774,7 +819,7 @@ func TestDriver_Realm(t *testing.T) {
 	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "IN ($1, $2)"))).
 		WithArgs("test", "public").
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  test        | nil
  public      | nil
@@ -813,7 +858,7 @@ func TestDriver_Realm(t *testing.T) {
 	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
 		WithArgs("test").
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  test        | nil
 `))
@@ -851,7 +896,7 @@ func TestInspectMode_InspectRealm(t *testing.T) {
 `))
 	mk.ExpectQuery(sqltest.Escape(schemasQuery)).
 		WillReturnRows(sqltest.Rows(`
- schema_name | comment 
+ schema_name | comment
 -------------+---------
  test        | nil
  public      | nil

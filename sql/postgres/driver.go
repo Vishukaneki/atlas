@@ -646,6 +646,20 @@ func (s *state) addObject(add *schema.AddObject) error {
 		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
 			s.append(s.functionComment(add, o, c.Text, ""))
 		}
+	case *Sequence:
+		create, drop, err := s.createDropSequence(o)
+		if err != nil {
+			return err
+		}
+		s.append(&migrate.Change{
+			Source:  add,
+			Cmd:     create,
+			Reverse: drop,
+			Comment: fmt.Sprintf("create sequence %q", o.Name),
+		})
+		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
+			s.append(s.sequenceComment(add, o, c.Text, ""))
+		}
 	default:
 		// unsupported object type.
 	}
@@ -669,6 +683,17 @@ func (s *state) dropObject(drop *schema.DropObject) error {
 			Cmd:     dropF,
 			Reverse: create,
 			Comment: fmt.Sprintf("drop function %q", o.Name),
+		})
+	case *Sequence:
+		create, dropS, err := s.createDropSequence(o)
+		if err != nil {
+			return err
+		}
+		s.append(&migrate.Change{
+			Source:  drop,
+			Cmd:     dropS,
+			Reverse: create,
+			Comment: fmt.Sprintf("drop sequence %q", o.Name),
 		})
 	default:
 		// unsupported object type.
@@ -697,6 +722,32 @@ func (s *state) modifyObject(modify *schema.ModifyObject) error {
 				return err
 			}
 			s.append(s.functionComment(modify, to, cto, cfrom))
+		}
+		return nil
+	}
+	if from, ok := modify.From.(*Sequence); ok {
+		to, ok := modify.To.(*Sequence)
+		if !ok {
+			return fmt.Errorf("altering objects (%T) to (%T) is not supported", modify.From, modify.To)
+		}
+		cmd, reverse, err := s.alterSequence(from, to)
+		if err != nil {
+			return err
+		}
+		if cmd != "" {
+			s.append(&migrate.Change{
+				Source:  modify,
+				Cmd:     cmd,
+				Reverse: reverse,
+				Comment: fmt.Sprintf("modify sequence %q", to.Name),
+			})
+		}
+		if change := sqlx.CommentDiff(from.Attrs, to.Attrs); change != nil {
+			cfrom, cto, err := commentChange(change)
+			if err != nil {
+				return err
+			}
+			s.append(s.sequenceComment(modify, to, cto, cfrom))
 		}
 		return nil
 	}
@@ -740,6 +791,18 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 			if f2 := o2.(*Function); functionChanged(o1, f2) {
 				changes = append(changes, &schema.ModifyObject{From: o1, To: f2})
 			}
+		case *Sequence:
+			o2, ok := to.Object(func(o schema.Object) bool {
+				s2, ok := o.(*Sequence)
+				return ok && sameSequence(o1, s2)
+			})
+			if !ok {
+				changes = append(changes, &schema.DropObject{O: o1})
+				continue
+			}
+			if s2 := o2.(*Sequence); sequenceChanged(o1, s2) {
+				changes = append(changes, &schema.ModifyObject{From: o1, To: s2})
+			}
 		default:
 			continue // Unsupported object type.
 		}
@@ -761,6 +824,13 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 			}); !ok {
 				changes = append(changes, &schema.AddObject{O: o1})
 			}
+		case *Sequence:
+			if _, ok := from.Object(func(o schema.Object) bool {
+				s2, ok := o.(*Sequence)
+				return ok && sameSequence(o1, s2)
+			}); !ok {
+				changes = append(changes, &schema.AddObject{O: o1})
+			}
 		default:
 			continue // Unsupported object type.
 		}
@@ -770,6 +840,10 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 
 func sameFunction(f1, f2 *Function) bool {
 	return f1.Name == f2.Name && f1.Args == f2.Args
+}
+
+func sameSequence(s1, s2 *Sequence) bool {
+	return s1.Name == s2.Name
 }
 
 func functionChanged(f1, f2 *Function) bool {
@@ -786,6 +860,85 @@ func functionChanged(f1, f2 *Function) bool {
 		sqlx.BodyDefChanged(f1.Body, f2.Body)
 }
 
+func sequenceChanged(s1, s2 *Sequence) bool {
+	return sequenceTypeName(s1) != sequenceTypeName(s2) ||
+		sequenceStart(s1) != sequenceStart(s2) ||
+		sequenceIncrement(s1) != sequenceIncrement(s2) ||
+		sequenceMin(s1) != sequenceMin(s2) ||
+		sequenceMax(s1) != sequenceMax(s2) ||
+		sequenceCache(s1) != sequenceCache(s2) ||
+		s1.Cycle != s2.Cycle ||
+		!reflect.DeepEqual(s1.Attrs, s2.Attrs)
+}
+
+func sequenceTypeName(s *Sequence) string {
+	if s == nil || s.Type == nil {
+		return TypeBigInt
+	}
+	t, err := FormatType(s.Type)
+	if err != nil {
+		return ""
+	}
+	return t
+}
+
+func sequenceStart(s *Sequence) int64 {
+	if s != nil && s.Start != 0 {
+		return s.Start
+	}
+	if sequenceIncrement(s) < 0 {
+		return -1
+	}
+	return defaultSeqStart
+}
+
+func sequenceIncrement(s *Sequence) int64 {
+	if s != nil && s.Increment != 0 {
+		return s.Increment
+	}
+	return defaultSeqIncrement
+}
+
+func sequenceCache(s *Sequence) int64 {
+	if s != nil && s.Cache != 0 {
+		return s.Cache
+	}
+	return defaultSeqCache
+}
+
+func sequenceMin(s *Sequence) int64 {
+	if s != nil && s.Min != nil {
+		return *s.Min
+	}
+	min, _ := sequenceTypeBounds(s)
+	if sequenceIncrement(s) < 0 {
+		return min
+	}
+	return 1
+}
+
+func sequenceMax(s *Sequence) int64 {
+	if s != nil && s.Max != nil {
+		return *s.Max
+	}
+	_, max := sequenceTypeBounds(s)
+	if sequenceIncrement(s) < 0 {
+		return -1
+	}
+	return max
+}
+
+func sequenceTypeBounds(s *Sequence) (int64, int64) {
+	switch sequenceTypeName(s) {
+	case TypeSmallInt, TypeInt2:
+		return -32768, 32767
+	case TypeInteger, TypeInt, TypeInt4:
+		return -2147483648, 2147483647
+	default:
+		return -9223372036854775807 - 1, 9223372036854775807
+	}
+}
+
 func convertDomains(_ []*sqlspec.Table, domains []*domain, _ *schema.Realm) error {
 	if len(domains) > 0 {
 		return fmt.Errorf("postgres: domains are not supported by this version. Use: https://atlasgo.io/getting-started")
@@ -800,9 +953,59 @@ func convertAggregate(d *doc, _ *schema.Realm) error {
 	return nil
 }
 
-func convertSequences(_ []*sqlspec.Table, seqs []*sqlspec.Sequence, _ *schema.Realm) error {
-	if len(seqs) > 0 {
-		return fmt.Errorf("postgres: sequences are not supported by this version. Use: https://atlasgo.io/getting-started")
+func convertSequences(_ []*sqlspec.Table, seqs []*sqlspec.Sequence, r *schema.Realm) error {
+	for _, spec := range seqs {
+		name, err := specutil.SchemaName(spec.Schema)
+		if err != nil {
+			return fmt.Errorf("cannot extract schema name for sequence %q: %w", spec.Name, err)
+		}
+		s, ok := r.Schema(name)
+		if !ok {
+			return fmt.Errorf("schema %q not found for sequence %q", name, spec.Name)
+		}
+		seq := &Sequence{Name: spec.Name, Schema: s}
+		schemahcl.AppendPos(&seq.Attrs, spec.Range)
+		if spec.Type != "" {
+			typ, err := ParseType(spec.Type)
+			if err != nil {
+				return err
+			}
+			seq.Type = typ
+		}
+		if v, ok, err := optionalInt64(spec.Start); err != nil {
+			return err
+		} else if ok {
+			seq.Start = v
+		}
+		if v, ok, err := optionalInt64(spec.Increment); err != nil {
+			return err
+		} else if ok {
+			seq.Increment = v
+		}
+		if v, ok, err := optionalInt64(spec.Min); err != nil {
+			return err
+		} else if ok {
+			seq.Min = &v
+		}
+		if v, ok, err := optionalInt64(spec.Max); err != nil {
+			return err
+		} else if ok {
+			seq.Max = &v
+		}
+		if v, ok, err := optionalInt64(spec.Cache); err != nil {
+			return err
+		} else if ok {
+			seq.Cache = v
+		}
+		seq.Cycle = spec.Cycle
+		if attr, ok := spec.Attr("comment"); ok {
+			c, err := attr.String()
+			if err != nil {
+				return err
+			}
+			seq.Attrs = append(seq.Attrs, &schema.Comment{Text: c})
+		}
+		s.Objects = append(s.Objects, seq)
 	}
 	return nil
 }
@@ -843,6 +1046,12 @@ func objectSpec(d *doc, spec *specutil.SchemaSpec, s *schema.Schema) error {
 			})
 		} else if f, ok := o.(*Function); ok {
 			d.Functions = append(d.Functions, functionSpec(f))
+		} else if s, ok := o.(*Sequence); ok {
+			seq, err := sequenceSpec(s)
+			if err != nil {
+				return err
+			}
+			d.Sequences = append(d.Sequences, seq)
 		}
 	}
 	return nil

@@ -52,6 +52,9 @@ func (i *inspect) InspectRealm(ctx context.Context, opts *schema.InspectRealmOpt
 			if err := i.inspectEnums(ctx, r); err != nil {
 				return nil, err
 			}
+			if err := i.inspectDomains(ctx, r); err != nil {
+				return nil, err
+			}
 		}
 		if mode.Is(schema.InspectTables) {
 			if err := i.inspectTables(ctx, r, nil); err != nil {
@@ -71,6 +74,11 @@ func (i *inspect) InspectRealm(ctx context.Context, opts *schema.InspectRealmOpt
 		}
 		if mode.Is(schema.InspectFuncs) {
 			if err := i.functions(ctx, r); err != nil {
+				return nil, err
+			}
+		}
+		if mode.Is(schema.InspectObjects) {
+			if err := i.sequences(ctx, r); err != nil {
 				return nil, err
 			}
 		}
@@ -145,6 +153,9 @@ func (i *inspect) InspectSchema(ctx context.Context, name string, opts *schema.I
 		if err := i.inspectEnums(ctx, r); err != nil {
 			return nil, err
 		}
+		if err := i.inspectDomains(ctx, r); err != nil {
+			return nil, err
+		}
 	}
 	if mode.Is(schema.InspectTables) {
 		if err := i.inspectTables(ctx, r, opts); err != nil {
@@ -162,6 +173,11 @@ func (i *inspect) InspectSchema(ctx context.Context, name string, opts *schema.I
 	}
 	if mode.Is(schema.InspectFuncs) {
 		if err := i.functions(ctx, r); err != nil {
+			return nil, err
+		}
+	}
+	if mode.Is(schema.InspectObjects) {
+		if err := i.sequences(ctx, r); err != nil {
 			return nil, err
 		}
 	}
@@ -351,6 +367,56 @@ func (i *inspect) functions(ctx context.Context, realm *schema.Realm) error {
 			f.Attrs = append(f.Attrs, &schema.Comment{Text: comment.String})
 		}
 		s.Objects = append(s.Objects, f)
+	}
+	return rows.Err()
+}
+
+func (i *inspect) sequences(ctx context.Context, realm *schema.Realm) error {
+	args := make([]any, 0, len(realm.Schemas))
+	for _, s := range realm.Schemas {
+		args = append(args, s.Name)
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(sequencesQuery, nArgs(0, len(args))), args...)
+	if err != nil {
+		return fmt.Errorf("postgres: querying sequences: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			schemaName, name, typ     string
+			start, min, max, inc, cch int64
+			cycle                     bool
+			comment                   sql.NullString
+		)
+		if err := rows.Scan(&schemaName, &name, &typ, &start, &min, &max, &inc, &cch, &cycle, &comment); err != nil {
+			return fmt.Errorf("postgres: scanning sequence: %w", err)
+		}
+		s, ok := realm.Schema(schemaName)
+		if !ok {
+			return fmt.Errorf("schema %q was not found in realm", schemaName)
+		}
+		st, err := ParseType(typ)
+		if err != nil {
+			return err
+		}
+		seq := &Sequence{
+			Name:      name,
+			Schema:    s,
+			Type:      st,
+			Start:     start,
+			Increment: inc,
+			Cache:     cch,
+			Min:       &min,
+			Max:       &max,
+			Cycle:     cycle,
+		}
+		if comment.Valid {
+			seq.Attrs = append(seq.Attrs, &schema.Comment{Text: comment.String})
+		}
+		s.Objects = append(s.Objects, seq)
 	}
 	return rows.Err()
 }
@@ -801,6 +867,66 @@ func (i *inspect) inspectEnums(ctx context.Context, r *schema.Realm) error {
 		e.Values = append(e.Values, v)
 	}
 	return nil
+}
+
+func (i *inspect) inspectDomains(ctx context.Context, r *schema.Realm) error {
+	args := make([]any, 0, len(r.Schemas))
+	for _, s := range r.Schemas {
+		args = append(args, s.Name)
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(domainsQuery, nArgs(0, len(args))), args...)
+	if err != nil {
+		return fmt.Errorf("postgres: querying domains: %w", err)
+	}
+	defer rows.Close()
+	domains := make(map[string]*DomainType)
+	for rows.Next() {
+		var (
+			schemaName, name, typ string
+			notNull              bool
+			def, comment         sql.NullString
+			checkName, checkExpr sql.NullString
+		)
+		if err := rows.Scan(&schemaName, &name, &typ, &notNull, &def, &comment, &checkName, &checkExpr); err != nil {
+			return fmt.Errorf("postgres: scanning domain: %w", err)
+		}
+		s, ok := r.Schema(schemaName)
+		if !ok {
+			return fmt.Errorf("schema %q was not found in realm", schemaName)
+		}
+		key := schemaName + "." + name
+		d, ok := domains[key]
+		if !ok {
+			t, err := i.parseType(s, typ)
+			if err != nil {
+				return err
+			}
+			d = &DomainType{
+				T:      name,
+				Schema: s,
+				Type:   t,
+				Null:   !notNull,
+			}
+			if dep, ok := t.(schema.Object); ok {
+				d.Deps = appendDep(d.Deps, dep)
+			}
+			if def.Valid {
+				d.Default = &schema.RawExpr{X: def.String}
+			}
+			if comment.Valid {
+				d.Attrs = append(d.Attrs, &schema.Comment{Text: comment.String})
+			}
+			domains[key] = d
+			s.Objects = append(s.Objects, d)
+		}
+		if checkName.Valid {
+			d.Checks = append(d.Checks, &schema.Check{Name: checkName.String, Expr: checkExpr.String})
+		}
+	}
+	return rows.Err()
 }
 
 // indexes queries and appends the indexes of the given table.
@@ -1618,6 +1744,11 @@ func (d *DomainType) Underlying() schema.Type {
 	return d.Type
 }
 
+// ObjectDeps returns the objects this domain depends on.
+func (d *DomainType) ObjectDeps() []schema.Object {
+	return d.Deps
+}
+
 // SpecType returns the type of the composite type.
 func (c *CompositeType) SpecType() string {
 	return "composite"
@@ -1641,6 +1772,16 @@ func (f *Function) SpecName() string {
 // ObjectDeps returns the objects this function depends on.
 func (f *Function) ObjectDeps() []schema.Object {
 	return f.Deps
+}
+
+// SpecType returns the type of the sequence.
+func (s *Sequence) SpecType() string {
+	return "sequence"
+}
+
+// SpecName returns the name of the sequence.
+func (s *Sequence) SpecName() string {
+	return s.Name
 }
 
 const (
@@ -2164,6 +2305,32 @@ WHERE
 ORDER BY
 	n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
 `
+	sequencesQuery = `
+SELECT
+	n.nspname AS sequence_schema,
+	c.relname AS sequence_name,
+	format_type(s.seqtypid, NULL) AS data_type,
+	s.seqstart AS start_value,
+	s.seqmin AS min_value,
+	s.seqmax AS max_value,
+	s.seqincrement AS increment_by,
+	s.seqcache AS cache_size,
+	s.seqcycle AS cycle,
+	pg_catalog.obj_description(c.oid, 'pg_class') AS comment
+FROM
+	pg_catalog.pg_class AS c
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+	JOIN pg_catalog.pg_sequence AS s ON s.seqrelid = c.oid
+	LEFT JOIN pg_depend AS ed ON ed.classid = 'pg_catalog.pg_class'::regclass::oid AND ed.objid = c.oid AND ed.deptype = 'e'
+	LEFT JOIN pg_depend AS od ON od.classid = 'pg_catalog.pg_class'::regclass::oid AND od.objid = c.oid AND od.deptype IN ('a', 'i')
+WHERE
+	c.relkind = 'S'
+	AND n.nspname IN (%s)
+	AND ed.objid IS NULL
+	AND od.objid IS NULL
+ORDER BY
+	n.nspname, c.relname
+`
 	functionDepsQuery = `
 SELECT
 	n.nspname AS function_schema,
@@ -2236,7 +2403,29 @@ FROM
 WHERE
     n.nspname IN (%s)
 ORDER BY
-    n.nspname, e.enumtypid, e.enumsortorder
+	n.nspname, e.enumtypid, e.enumsortorder
+`
+	domainsQuery = `
+SELECT
+	n.nspname AS schema_name,
+	t.typname AS domain_name,
+	format_type(t.typbasetype, t.typtypmod) AS base_type,
+	t.typnotnull AS not_null,
+	pg_get_expr(t.typdefaultbin, 0) AS default_expr,
+	pg_catalog.obj_description(t.oid, 'pg_type') AS comment,
+	c.conname AS check_name,
+	pg_get_expr(c.conbin, 0) AS check_expr
+FROM
+	pg_catalog.pg_type AS t
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
+	LEFT JOIN pg_depend AS d ON d.classid = 'pg_catalog.pg_type'::regclass::oid AND d.objid = t.oid AND d.deptype = 'e'
+	LEFT JOIN pg_catalog.pg_constraint AS c ON c.contypid = t.oid AND c.contype = 'c'
+WHERE
+	t.typtype = 'd'
+	AND n.nspname IN (%s)
+	AND d.objid IS NULL
+ORDER BY
+	n.nspname, t.typname, c.conname
 `
 	// Query to list foreign-keys.
 	fksQuery = `

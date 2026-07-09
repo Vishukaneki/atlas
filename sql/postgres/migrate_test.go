@@ -1942,6 +1942,39 @@ func TestPlanFunctions(t *testing.T) {
 	require.Equal(t, `CREATE FUNCTION "public"."old" (text) RETURNS text LANGUAGE "sql" VOLATILE AS 'SELECT $1'`, changes.Changes[3].Reverse)
 }
 
+func TestPlanSequences(t *testing.T) {
+	s := schema.New("public")
+	min, max := int64(2), int64(100)
+	changes, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddObject{O: &Sequence{
+			Name:      "order_seq",
+			Schema:    s,
+			Type:      &schema.IntegerType{T: "integer"},
+			Start:     10,
+			Increment: 5,
+			Min:       &min,
+			Max:       &max,
+			Cache:     3,
+			Cycle:     true,
+			Attrs:     []schema.Attr{&schema.Comment{Text: "order numbers"}},
+		}},
+		&schema.ModifyObject{
+			From: &Sequence{Name: "plain_seq", Schema: s},
+			To:   &Sequence{Name: "plain_seq", Schema: s, Start: 20, Increment: 2},
+		},
+		&schema.DropObject{O: &Sequence{Name: "old_seq", Schema: s}},
+	})
+	require.NoError(t, err)
+	require.Len(t, changes.Changes, 4)
+	require.Equal(t, `CREATE SEQUENCE "public"."order_seq" AS integer START WITH 10 INCREMENT BY 5 MINVALUE 2 MAXVALUE 100 CACHE 3 CYCLE`, changes.Changes[0].Cmd)
+	require.Equal(t, `DROP SEQUENCE "public"."order_seq"`, changes.Changes[0].Reverse)
+	require.Equal(t, `COMMENT ON SEQUENCE "public"."order_seq" IS 'order numbers'`, changes.Changes[1].Cmd)
+	require.Equal(t, `ALTER SEQUENCE "public"."plain_seq" START WITH 20 INCREMENT BY 2`, changes.Changes[2].Cmd)
+	require.Equal(t, `ALTER SEQUENCE "public"."plain_seq" START WITH 1 INCREMENT BY 1`, changes.Changes[2].Reverse)
+	require.Equal(t, `DROP SEQUENCE "public"."old_seq"`, changes.Changes[3].Cmd)
+	require.Equal(t, `CREATE SEQUENCE "public"."old_seq"`, changes.Changes[3].Reverse)
+}
+
 func TestPlanTriggers(t *testing.T) {
 	s := schema.New("public")
 	users := schema.NewTable("users").SetSchema(s)

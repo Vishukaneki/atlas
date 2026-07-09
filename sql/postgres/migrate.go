@@ -1039,6 +1039,16 @@ func (s *state) functionComment(src schema.Change, f *Function, to, from string)
 	}
 }
 
+func (s *state) sequenceComment(src schema.Change, seq *Sequence, to, from string) *migrate.Change {
+	b := s.Build("COMMENT ON SEQUENCE").P(s.sequenceIdent(seq)).P("IS")
+	return &migrate.Change{
+		Cmd:     b.Clone().P(quote(to)).String(),
+		Source:  src,
+		Comment: fmt.Sprintf("set comment to sequence: %q", seq.Name),
+		Reverse: b.Clone().P(quote(from)).String(),
+	}
+}
+
 func (s *state) dropIndexes(src schema.Change, t *schema.Table, drops ...*schema.DropIndex) error {
 	adds := make([]*schema.AddIndex, len(drops))
 	for i, d := range drops {
@@ -1479,6 +1489,109 @@ func (s *state) createDropFunction(f *Function) (string, string) {
 	return s.createFunction("CREATE FUNCTION", f), s.Build("DROP FUNCTION").P(s.functionSignature(f)).String()
 }
 
+func (s *state) createDropSequence(seq *Sequence) (string, string, error) {
+	create, err := s.createSequence(seq)
+	if err != nil {
+		return "", "", err
+	}
+	return create, s.Build("DROP SEQUENCE").P(s.sequenceIdent(seq)).String(), nil
+}
+
+func (s *state) createSequence(seq *Sequence) (string, error) {
+	b := s.Build("CREATE SEQUENCE").P(s.sequenceIdent(seq))
+	if sequenceTypeName(seq) != TypeBigInt {
+		t, err := s.sequenceType(seq)
+		if err != nil {
+			return "", err
+		}
+		b.P("AS", t)
+	}
+	if sequenceStart(seq) != defaultSeqStart {
+		b.P("START WITH", strconv.FormatInt(sequenceStart(seq), 10))
+	}
+	if sequenceIncrement(seq) != defaultSeqIncrement {
+		b.P("INCREMENT BY", strconv.FormatInt(sequenceIncrement(seq), 10))
+	}
+	if seq.Min != nil && *seq.Min != sequenceMin(&Sequence{Type: seq.Type, Increment: seq.Increment}) {
+		b.P("MINVALUE", strconv.FormatInt(*seq.Min, 10))
+	}
+	if seq.Max != nil && *seq.Max != sequenceMax(&Sequence{Type: seq.Type, Increment: seq.Increment}) {
+		b.P("MAXVALUE", strconv.FormatInt(*seq.Max, 10))
+	}
+	if sequenceCache(seq) != defaultSeqCache {
+		b.P("CACHE", strconv.FormatInt(sequenceCache(seq), 10))
+	}
+	if seq.Cycle {
+		b.P("CYCLE")
+	}
+	return b.String(), nil
+}
+
+func (s *state) alterSequence(from, to *Sequence) (string, string, error) {
+	cmd, err := s.alterSequenceCmd(from, to)
+	if err != nil {
+		return "", "", err
+	}
+	reverse, err := s.alterSequenceCmd(to, from)
+	if err != nil {
+		return "", "", err
+	}
+	return cmd, reverse, nil
+}
+
+func (s *state) alterSequenceCmd(from, to *Sequence) (string, error) {
+	b := s.Build("ALTER SEQUENCE").P(s.sequenceIdent(to))
+	changed := false
+	if sequenceTypeName(from) != sequenceTypeName(to) {
+		t, err := s.sequenceType(to)
+		if err != nil {
+			return "", err
+		}
+		b.P("AS", t)
+		changed = true
+	}
+	if sequenceStart(from) != sequenceStart(to) {
+		b.P("START WITH", strconv.FormatInt(sequenceStart(to), 10))
+		changed = true
+	}
+	if sequenceIncrement(from) != sequenceIncrement(to) {
+		b.P("INCREMENT BY", strconv.FormatInt(sequenceIncrement(to), 10))
+		changed = true
+	}
+	if sequenceMin(from) != sequenceMin(to) {
+		if to.Min == nil || *to.Min == sequenceMin(&Sequence{Type: to.Type, Increment: to.Increment}) {
+			b.P("NO MINVALUE")
+		} else {
+			b.P("MINVALUE", strconv.FormatInt(*to.Min, 10))
+		}
+		changed = true
+	}
+	if sequenceMax(from) != sequenceMax(to) {
+		if to.Max == nil || *to.Max == sequenceMax(&Sequence{Type: to.Type, Increment: to.Increment}) {
+			b.P("NO MAXVALUE")
+		} else {
+			b.P("MAXVALUE", strconv.FormatInt(*to.Max, 10))
+		}
+		changed = true
+	}
+	if sequenceCache(from) != sequenceCache(to) {
+		b.P("CACHE", strconv.FormatInt(sequenceCache(to), 10))
+		changed = true
+	}
+	if from.Cycle != to.Cycle {
+		if to.Cycle {
+			b.P("CYCLE")
+		} else {
+			b.P("NO CYCLE")
+		}
+		changed = true
+	}
+	if !changed {
+		return "", nil
+	}
+	return b.String(), nil
+}
+
 func (s *state) createDropTrigger(t *schema.Trigger) (string, string) {
 	return s.createTrigger(t), s.Build("DROP TRIGGER").Ident(t.Name).P("ON").Table(t.Table).String()
 }
@@ -1602,6 +1715,17 @@ func viewOptions(attrs []schema.Attr) []string {
 
 func (s *state) viewIdent(v *schema.View) string {
 	return s.typeIdent(v.Schema, v.Name)
+}
+
+func (s *state) sequenceIdent(seq *Sequence) string {
+	return s.typeIdent(seq.Schema, seq.Name)
+}
+
+func (s *state) sequenceType(seq *Sequence) (string, error) {
+	if seq.Type == nil {
+		return TypeBigInt, nil
+	}
+	return s.formatType(seq.Type)
 }
 
 func (s *state) enumIdent(e *schema.EnumType) string {

@@ -655,6 +655,31 @@ func TestDefaultDiff(t *testing.T) {
 	require.IsType(t, &schema.DropTable{}, changes[0])
 }
 
+func TestDiff_Sequences(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	mock{m}.version("130000")
+	drv, err := Open(db)
+	require.NoError(t, err)
+	from := schema.New("public").AddObjects(
+		&Sequence{Name: "dropped"},
+		&Sequence{Name: "modified", Start: 1, Increment: 1},
+		&Sequence{Name: "unchanged", Start: 1, Increment: 1},
+	)
+	to := schema.New("public").AddObjects(
+		&Sequence{Name: "modified", Start: 10, Increment: 5},
+		&Sequence{Name: "unchanged"},
+		&Sequence{Name: "added"},
+	)
+	changes, err := drv.SchemaDiff(from, to)
+	require.NoError(t, err)
+	require.EqualValues(t, []schema.Change{
+		&schema.DropObject{O: from.Objects[0]},
+		&schema.ModifyObject{From: from.Objects[1], To: to.Objects[0]},
+		&schema.AddObject{O: to.Objects[2]},
+	}, changes)
+}
+
 func TestDiff_ViewDiff(t *testing.T) {
 	from := schema.New("public").AddViews(
 		schema.NewView("active_users", "SELECT id FROM users WHERE active"),

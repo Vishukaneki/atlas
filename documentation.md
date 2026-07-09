@@ -1,8 +1,8 @@
 # Postgres Driver Support Documentation
 
-This document explains the production-grade view, function, and trigger support added to the Postgres driver path. It focuses on how these objects move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
+This document explains the production-grade view, function, sequence, and trigger support added to the Postgres driver path. It focuses on how these objects move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
 
-The current implemented scope is ordinary Postgres views, ordinary Postgres functions, and ordinary table/view triggers. Extensions, procedures, domains beyond the existing type support, and richer sequence handling are separate follow-up areas.
+The current implemented scope is ordinary Postgres views, ordinary Postgres functions, standalone Postgres sequences, and ordinary table/view triggers. Extensions, procedures, domains beyond the existing type support, and ownership/permission handling are separate follow-up areas.
 
 ## Scope
 
@@ -36,6 +36,11 @@ Implemented:
   - `ROWS`
   - `PARALLEL`
   - function-local `SET` clauses
+- Standalone Postgres sequence objects:
+  - inspection through `InspectObjects`
+  - diff through `AddObject`, `DropObject`, and `ModifyObject`
+  - migration planning through `CREATE SEQUENCE`, `ALTER SEQUENCE`, and `DROP SEQUENCE`
+  - SQLSpec/HCL `sequence` blocks
 - Table-owned trigger support:
   - inspection through `InspectTriggers`
   - diff through `AddTrigger`, `DropTrigger`, and `ModifyTrigger`
@@ -50,7 +55,7 @@ Not implemented in this pass:
 - Procedures.
 - Function ownership, grants, privileges, support functions, leakproof, and transforms.
 - Extensions as first-class `schema.Object` structs.
-- General sequence diffing beyond the existing identity/serial-related paths.
+- Sequence ownership and privileges.
 
 ## Data Model
 
@@ -858,6 +863,121 @@ The driver suppresses Postgres defaults during inspection/HCL conversion:
 
 That keeps generated HCL from filling up with default noise while still preserving non-default behavior.
 
+## Sequence Support
+
+Standalone sequences are implemented as Postgres-specific schema objects, not as a global `schema.Sequence` type.
+
+The object model reuses the existing Postgres `Sequence` struct:
+
+```go
+type Sequence struct {
+    schema.Object
+    Name      string
+    Schema    *schema.Schema
+    Type      schema.Type
+    Start     int64
+    Increment int64
+    Last      int64
+    Cache     int64
+    Min, Max  *int64
+    Cycle     bool
+    Attrs     []schema.Attr
+}
+```
+
+The same struct is still used for identity/serial internals. Standalone sequence management uses the `Name`, `Schema`, `Type`, `Start`, `Increment`, `Min`, `Max`, `Cache`, `Cycle`, and `Attrs` fields.
+
+### Sequence Inspection
+
+Standalone sequences are inspected when `schema.InspectObjects` is enabled.
+
+The query reads from:
+
+- `pg_class`
+- `pg_namespace`
+- `pg_sequence`
+- `pg_depend`
+
+It includes only `pg_class.relkind = 'S'`.
+
+It excludes:
+
+- extension-owned sequences through `pg_depend.deptype = 'e'`
+- serial and identity-owned sequences through `pg_depend.deptype IN ('a', 'i')`
+
+That means table-owned implementation details do not appear as standalone managed objects.
+
+### Sequence Diff Flow
+
+Sequences are diffed as schema objects.
+
+Identity key:
+
+```go
+name
+```
+
+Within a schema, Atlas emits:
+
+- `schema.AddObject` when the sequence exists only in desired state
+- `schema.DropObject` when the sequence exists only in current state
+- `schema.ModifyObject` when sequence options or comments changed
+
+Diffing is default-aware. For example, omitted HCL defaults compare equal to inspected Postgres defaults:
+
+- type: `bigint`
+- start: `1`
+- increment: `1`
+- cache: `1`
+- min/max: Postgres defaults for the sequence type and direction
+- cycle: `false`
+
+### Sequence Migration Flow
+
+Create:
+
+```sql
+CREATE SEQUENCE "public"."order_seq" AS integer START WITH 10 INCREMENT BY 5 MINVALUE 2 MAXVALUE 100 CACHE 3 CYCLE
+```
+
+Modify:
+
+```sql
+ALTER SEQUENCE "public"."order_seq" START WITH 20 INCREMENT BY 2
+```
+
+Drop:
+
+```sql
+DROP SEQUENCE "public"."order_seq"
+```
+
+Comments:
+
+```sql
+COMMENT ON SEQUENCE "public"."order_seq" IS 'order numbers'
+```
+
+### Sequence HCL Shape
+
+```hcl
+schema "public" {}
+
+sequence "order_seq" {
+  schema    = schema.public
+  type      = "integer"
+  start     = 10
+  increment = 5
+  min       = 2
+  max       = 100
+  cache     = 3
+  cycle     = true
+  comment   = "order numbers"
+}
+```
+
+The `type` field is intentionally a string for sequences. Postgres only accepts sequence data types such as `smallint`, `integer`, and `bigint`; conversion still parses this string into a Postgres `schema.Type` internally.
+
 ## Trigger Support
 
 Triggers are modeled as table-owned schema elements and top-level HCL resources.
@@ -1031,6 +1151,17 @@ Still not modeled:
 - ownership and privileges
 - procedures
 - aggregates as managed function-like objects
+
+### Sequence Follow-Ups
+
+Standalone sequence support covers ordinary sequence DDL, comments, inspection, diffing, migration planning, and HCL.
+
+Still not modeled:
+
+- `OWNED BY` relationships as managed standalone sequence metadata
+- sequence ownership and privileges
+- current sequence values as migration state
+- rename inference
 
 ### Trigger Follow-Ups
 

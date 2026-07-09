@@ -539,6 +539,70 @@ schema "public" {
 `, string(buf))
 }
 
+func TestUnmarshalSpec_Sequence(t *testing.T) {
+	var s schema.Schema
+	f := `
+schema "public" {}
+sequence "order_seq" {
+  schema    = schema.public
+  type      = "integer"
+  start     = 10
+  increment = 5
+  min       = 2
+  max       = 100
+  cache     = 3
+  cycle     = true
+  comment   = "order numbers"
+}
+`
+	require.NoError(t, EvalHCLBytes([]byte(f), &s, nil))
+	require.Len(t, s.Objects, 1)
+	seq := s.Objects[0].(*Sequence)
+	require.Equal(t, "order_seq", seq.Name)
+	require.EqualValues(t, &schema.IntegerType{T: "integer"}, seq.Type)
+	require.EqualValues(t, int64(10), seq.Start)
+	require.EqualValues(t, int64(5), seq.Increment)
+	require.EqualValues(t, func() *int64 { v := int64(2); return &v }(), seq.Min)
+	require.EqualValues(t, func() *int64 { v := int64(100); return &v }(), seq.Max)
+	require.EqualValues(t, int64(3), seq.Cache)
+	require.True(t, seq.Cycle)
+	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "order numbers"}}, seq.Attrs)
+}
+
+func TestMarshalSpec_Sequence(t *testing.T) {
+	s := schema.New("public")
+	min, max := int64(2), int64(100)
+	s.AddObjects(&Sequence{
+		Name:      "order_seq",
+		Schema:    s,
+		Type:      &schema.IntegerType{T: "integer"},
+		Start:     10,
+		Increment: 5,
+		Min:       &min,
+		Max:       &max,
+		Cache:     3,
+		Cycle:     true,
+		Attrs:     []schema.Attr{&schema.Comment{Text: "order numbers"}},
+	})
+
+	buf, err := MarshalHCL(s)
+	require.NoError(t, err)
+	require.Equal(t, `sequence "order_seq" {
+  schema    = schema.public
+  type      = "integer"
+  start     = 10
+  increment = 5
+  min       = 2
+  max       = 100
+  cache     = 3
+  cycle     = true
+  comment   = "order numbers"
+}
+schema "public" {
+}
+`, string(buf))
+}
+
 func TestUnmarshalSpec_IndexType(t *testing.T) {
 	f := `
 schema "s" {}

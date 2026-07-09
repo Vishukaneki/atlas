@@ -451,6 +451,7 @@ const (
 	defaultIdentityGen  = "BY DEFAULT"
 	defaultSeqStart     = 1
 	defaultSeqIncrement = 1
+	defaultSeqCache     = 1
 )
 
 // identityChanged reports if one of the identity attributes was changed.
