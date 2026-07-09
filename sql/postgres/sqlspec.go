@@ -106,6 +106,17 @@ type (
 		Volatility      string         `spec:"volatility"`
 		SecurityDefiner bool           `spec:"security_definer,omitempty"`
 		Strict          bool           `spec:"strict,omitempty"`
+		Cost            cty.Value      `spec:"cost"`
+		Rows            cty.Value      `spec:"rows"`
+		Parallel        string         `spec:"parallel,omitempty"`
+		Set             []*functionSet `spec:"set"`
+		schemahcl.DefaultExtension
+	}
+
+	// functionSet holds the specification for a function SET clause.
+	functionSet struct {
+		Name  string `spec:",name"`
+		Value string `spec:"value"`
 		schemahcl.DefaultExtension
 	}
 
@@ -877,9 +888,26 @@ func convertFunctions(specs []*function, r *schema.Realm) error {
 			Volatility:      strings.ToUpper(spec.Volatility),
 			SecurityDefiner: spec.SecurityDefiner,
 			Strict:          spec.Strict,
+			Parallel:        strings.ToUpper(spec.Parallel),
 		}
 		if f.Volatility == "" {
 			f.Volatility = "VOLATILE"
+		}
+		if cost, ok, err := optionalFloat(spec.Cost); err != nil {
+			return err
+		} else if ok && cost != defaultFunctionCost(f.Lang) {
+			f.Cost = &cost
+		}
+		if rows, ok, err := optionalFloat(spec.Rows); err != nil {
+			return err
+		} else if ok && rows != defaultFunctionRows {
+			f.Rows = &rows
+		}
+		if f.Parallel == "UNSAFE" {
+			f.Parallel = ""
+		}
+		for _, s := range spec.Set {
+			f.Set = append(f.Set, FunctionSet{Name: s.Name, Value: s.Value})
 		}
 		if attr, ok := spec.Attr("comment"); ok {
 			c, err := attr.String()
@@ -903,6 +931,16 @@ func functionSpec(f *Function) *function {
 		Volatility:      strings.ToLower(f.Volatility),
 		SecurityDefiner: f.SecurityDefiner,
 		Strict:          f.Strict,
+		Parallel:        strings.ToLower(f.Parallel),
+	}
+	if f.Cost != nil {
+		spec.Cost = cty.NumberFloatVal(*f.Cost)
+	}
+	if f.Rows != nil {
+		spec.Rows = cty.NumberFloatVal(*f.Rows)
+	}
+	for _, s := range f.Set {
+		spec.Set = append(spec.Set, &functionSet{Name: s.Name, Value: s.Value})
 	}
 	if f.Schema != nil {
 		spec.Schema = specutil.SchemaRef(f.Schema.Name)
@@ -911,6 +949,17 @@ func functionSpec(f *Function) *function {
 		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
 	}
 	return spec
+}
+
+func optionalFloat(v cty.Value) (float64, bool, error) {
+	if v == cty.NilVal || v.IsNull() {
+		return 0, false, nil
+	}
+	if v.Type() != cty.Number {
+		return 0, false, fmt.Errorf("expected number, got %s", v.Type().FriendlyName())
+	}
+	f, _ := v.AsBigFloat().Float64()
+	return f, true, nil
 }
 
 func convertTriggers(specs []*trigger, r *schema.Realm) error {

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +78,9 @@ func (i *inspect) InspectRealm(ctx context.Context, opts *schema.InspectRealmOpt
 			if err := i.triggers(ctx, r); err != nil {
 				return nil, err
 			}
+		}
+		if err := i.dependencies(ctx, r, mode); err != nil {
+			return nil, err
 		}
 	}
 	return schema.ExcludeRealm(r, opts.Exclude)
@@ -165,6 +169,9 @@ func (i *inspect) InspectSchema(ctx context.Context, name string, opts *schema.I
 		if err := i.triggers(ctx, r); err != nil {
 			return nil, err
 		}
+	}
+	if err := i.dependencies(ctx, r, mode); err != nil {
+		return nil, err
 	}
 	return schema.ExcludeSchema(r.Schemas[0], opts.Exclude)
 }
@@ -304,10 +311,13 @@ func (i *inspect) functions(ctx context.Context, realm *schema.Realm) error {
 	for rows.Next() {
 		var (
 			fSchema, name, args, returns, lang, body, volatility string
+			parallel                                             string
+			cost, rowsN                                          float64
+			retSet                                               bool
 			securityDefiner, strict                              bool
-			comment                                              sql.NullString
+			config, comment                                      sql.NullString
 		)
-		if err := rows.Scan(&fSchema, &name, &args, &returns, &lang, &body, &volatility, &securityDefiner, &strict, &comment); err != nil {
+		if err := rows.Scan(&fSchema, &name, &args, &returns, &lang, &body, &volatility, &securityDefiner, &strict, &cost, &rowsN, &retSet, &parallel, &config, &comment); err != nil {
 			return fmt.Errorf("postgres: scanning function: %w", err)
 		}
 		s, ok := realm.Schema(fSchema)
@@ -324,6 +334,18 @@ func (i *inspect) functions(ctx context.Context, realm *schema.Realm) error {
 			Volatility:      volatility,
 			SecurityDefiner: securityDefiner,
 			Strict:          strict,
+		}
+		if cost != defaultFunctionCost(lang) {
+			f.Cost = &cost
+		}
+		if retSet && rowsN != defaultFunctionRows {
+			f.Rows = &rowsN
+		}
+		if parallel != "" && parallel != "UNSAFE" {
+			f.Parallel = parallel
+		}
+		if config.Valid {
+			f.Set = parseFunctionSet(config.String)
 		}
 		if comment.Valid {
 			f.Attrs = append(f.Attrs, &schema.Comment{Text: comment.String})
@@ -384,7 +406,7 @@ func (i *inspect) triggers(ctx context.Context, realm *schema.Realm) error {
 			ForEach:    triggerForEach(tgtype),
 			Func:       fn,
 			Args:       parseTriggerArgs(tgargs),
-			Deps:       []schema.Object{fn},
+			Deps:       []schema.Object{t, fn},
 		}
 		if when.Valid {
 			tr.When = when.String
@@ -398,6 +420,151 @@ func (i *inspect) triggers(ctx context.Context, realm *schema.Realm) error {
 		t.Triggers = append(t.Triggers, tr)
 	}
 	return rows.Err()
+}
+
+func (i *inspect) dependencies(ctx context.Context, realm *schema.Realm, mode schema.InspectMode) error {
+	if mode.Is(schema.InspectViews) {
+		if err := i.viewDeps(ctx, realm); err != nil {
+			return err
+		}
+	}
+	if mode.Is(schema.InspectFuncs) {
+		if err := i.functionDeps(ctx, realm); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (i *inspect) viewDeps(ctx context.Context, realm *schema.Realm) error {
+	args := make([]any, 0, len(realm.Schemas))
+	for _, s := range realm.Schemas {
+		if len(s.Views) > 0 {
+			args = append(args, s.Name)
+		}
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(viewDepsQuery, nArgs(0, len(args))), args...)
+	if err != nil {
+		return fmt.Errorf("postgres: querying view dependencies: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			vSchema, vName, refSchema, refName, refKind string
+			refRelKind, refFuncArgs                     sql.NullString
+		)
+		if err := rows.Scan(&vSchema, &vName, &refSchema, &refName, &refKind, &refRelKind, &refFuncArgs); err != nil {
+			return fmt.Errorf("postgres: scanning view dependency: %w", err)
+		}
+		s, ok := realm.Schema(vSchema)
+		if !ok {
+			return fmt.Errorf("schema %q was not found in realm", vSchema)
+		}
+		v, ok := s.View(vName)
+		if !ok {
+			return fmt.Errorf("view %q was not found in schema %q", vName, vSchema)
+		}
+		if dep := resolveDependency(realm, refSchema, refName, refKind, refRelKind.String, refFuncArgs.String); dep != nil {
+			v.Deps = appendDep(v.Deps, dep)
+		}
+	}
+	return rows.Err()
+}
+
+func (i *inspect) functionDeps(ctx context.Context, realm *schema.Realm) error {
+	args := make([]any, 0, len(realm.Schemas))
+	for _, s := range realm.Schemas {
+		if slices.ContainsFunc(s.Objects, func(o schema.Object) bool {
+			_, ok := o.(*Function)
+			return ok
+		}) {
+			args = append(args, s.Name)
+		}
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(functionDepsQuery, nArgs(0, len(args))), args...)
+	if err != nil {
+		return fmt.Errorf("postgres: querying function dependencies: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			fSchema, fName, fArgs, refSchema, refName, refKind string
+			refTypeKind, refFuncArgs                           sql.NullString
+		)
+		if err := rows.Scan(&fSchema, &fName, &fArgs, &refSchema, &refName, &refKind, &refTypeKind, &refFuncArgs); err != nil {
+			return fmt.Errorf("postgres: scanning function dependency: %w", err)
+		}
+		s, ok := realm.Schema(fSchema)
+		if !ok {
+			return fmt.Errorf("schema %q was not found in realm", fSchema)
+		}
+		o, ok := s.Object(func(o schema.Object) bool {
+			f, ok := o.(*Function)
+			return ok && sameFunction(f, &Function{Name: fName, Args: fArgs})
+		})
+		if !ok {
+			return fmt.Errorf("function %q was not found in schema %q", fName, fSchema)
+		}
+		if dep := resolveDependency(realm, refSchema, refName, refKind, refTypeKind.String, refFuncArgs.String); dep != nil && dep != o {
+			f := o.(*Function)
+			f.Deps = appendDep(f.Deps, dep)
+		}
+	}
+	return rows.Err()
+}
+
+func resolveDependency(realm *schema.Realm, refSchema, refName, refKind, refType, refArgs string) schema.Object {
+	s, ok := realm.Schema(refSchema)
+	if !ok {
+		return nil
+	}
+	switch refKind {
+	case "relation":
+		if refType == "v" {
+			if v, ok := s.View(refName); ok {
+				return v
+			}
+			return nil
+		}
+		if t, ok := s.Table(refName); ok {
+			return t
+		}
+	case "function":
+		if o, ok := s.Object(func(o schema.Object) bool {
+			f, ok := o.(*Function)
+			return ok && sameFunction(f, &Function{Name: refName, Args: refArgs})
+		}); ok {
+			return o
+		}
+	case "type":
+		if o, ok := s.Object(func(o schema.Object) bool {
+			switch o := o.(type) {
+			case *schema.EnumType:
+				return refType == "e" && o.T == refName
+			case *DomainType:
+				return refType == "d" && o.T == refName
+			case *CompositeType:
+				return refType == "c" && o.T == refName
+			}
+			return false
+		}); ok {
+			return o
+		}
+	}
+	return nil
+}
+
+func appendDep(deps []schema.Object, dep schema.Object) []schema.Object {
+	if dep == nil || slices.Contains(deps, dep) {
+		return deps
+	}
+	return append(deps, dep)
 }
 
 // viewColumns queries and appends columns of the given schema views.
@@ -1350,8 +1517,18 @@ type (
 		Volatility      string
 		SecurityDefiner bool
 		Strict          bool
+		Cost            *float64
+		Rows            *float64
+		Parallel        string
+		Set             []FunctionSet
 		Attrs           []schema.Attr
 		Deps            []schema.Object
+	}
+
+	// FunctionSet describes a SET configuration_parameter clause.
+	FunctionSet struct {
+		Name  string
+		Value string
 	}
 
 	// TriggerEnabled describes a non-default Postgres trigger enabled mode.
@@ -1461,6 +1638,11 @@ func (f *Function) SpecName() string {
 	return f.Name
 }
 
+// ObjectDeps returns the objects this function depends on.
+func (f *Function) ObjectDeps() []schema.Object {
+	return f.Deps
+}
+
 const (
 	triggerTypeRow       = 1 << 0
 	triggerTypeBefore    = 1 << 1
@@ -1517,6 +1699,31 @@ func parseTriggerArgs(args []byte) []string {
 		out[i] = string(parts[i])
 	}
 	return out
+}
+
+const defaultFunctionRows = 1000
+
+func defaultFunctionCost(lang string) float64 {
+	switch strings.ToLower(lang) {
+	case "c", "internal":
+		return 1
+	default:
+		return 100
+	}
+}
+
+func parseFunctionSet(config string) (sets []FunctionSet) {
+	for _, c := range strings.Split(config, "\n") {
+		if c == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(c, "=")
+		if !ok {
+			continue
+		}
+		sets = append(sets, FunctionSet{Name: name, Value: value})
+	}
+	return sets
 }
 
 // Underlying returns the underlying type of the array.
@@ -1890,6 +2097,36 @@ WHERE
 ORDER BY
 	n.nspname, c.relname
 `
+	viewDepsQuery = `
+SELECT
+	vn.nspname AS view_schema,
+	vc.relname AS view_name,
+	COALESCE(rn.nspname, pn.nspname) AS ref_schema,
+	COALESCE(rc.relname, p.proname) AS ref_name,
+	CASE
+		WHEN rc.oid IS NOT NULL THEN 'relation'
+		WHEN p.oid IS NOT NULL THEN 'function'
+	END AS ref_kind,
+	rc.relkind AS ref_relkind,
+	CASE WHEN p.oid IS NOT NULL THEN pg_get_function_identity_arguments(p.oid) END AS ref_function_arguments
+FROM
+	pg_catalog.pg_class AS vc
+	JOIN pg_catalog.pg_namespace AS vn ON vn.oid = vc.relnamespace
+	JOIN pg_catalog.pg_rewrite AS rw ON rw.ev_class = vc.oid
+	JOIN pg_catalog.pg_depend AS d ON d.classid = 'pg_catalog.pg_rewrite'::regclass::oid AND d.objid = rw.oid
+	LEFT JOIN pg_catalog.pg_class AS rc ON d.refclassid = 'pg_catalog.pg_class'::regclass::oid AND d.refobjid = rc.oid
+	LEFT JOIN pg_catalog.pg_namespace AS rn ON rn.oid = rc.relnamespace
+	LEFT JOIN pg_catalog.pg_proc AS p ON d.refclassid = 'pg_catalog.pg_proc'::regclass::oid AND d.refobjid = p.oid
+	LEFT JOIN pg_catalog.pg_namespace AS pn ON pn.oid = p.pronamespace
+WHERE
+	vc.relkind = 'v'
+	AND vn.nspname IN (%s)
+	AND d.deptype IN ('n', 'a')
+	AND d.refobjid <> vc.oid
+	AND (rc.relkind IN ('r', 'p', 'f', 'v') OR p.oid IS NOT NULL)
+ORDER BY
+	vn.nspname, vc.relname, ref_kind, ref_schema, ref_name
+`
 	functionsQuery = `
 SELECT
 	n.nspname AS function_schema,
@@ -1905,6 +2142,15 @@ SELECT
 	END AS function_volatility,
 	p.prosecdef AS security_definer,
 	p.proisstrict AS strict,
+	p.procost AS cost,
+	p.prorows AS rows,
+	p.proretset AS returns_set,
+	CASE p.proparallel
+		WHEN 's' THEN 'SAFE'
+		WHEN 'r' THEN 'RESTRICTED'
+		ELSE 'UNSAFE'
+	END AS parallel,
+	array_to_string(p.proconfig, E'\n') AS config,
 	pg_catalog.obj_description(p.oid, 'pg_proc') AS comment
 FROM
 	pg_catalog.pg_proc AS p
@@ -1917,6 +2163,36 @@ WHERE
 	AND d.objid IS NULL
 ORDER BY
 	n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
+`
+	functionDepsQuery = `
+SELECT
+	n.nspname AS function_schema,
+	p.proname AS function_name,
+	pg_get_function_identity_arguments(p.oid) AS function_arguments,
+	COALESCE(tn.nspname, dn.nspname) AS ref_schema,
+	COALESCE(t.typname, dp.proname) AS ref_name,
+	CASE
+		WHEN t.oid IS NOT NULL THEN 'type'
+		WHEN dp.oid IS NOT NULL THEN 'function'
+	END AS ref_kind,
+	t.typtype AS ref_type_kind,
+	CASE WHEN dp.oid IS NOT NULL THEN pg_get_function_identity_arguments(dp.oid) END AS ref_function_arguments
+FROM
+	pg_catalog.pg_proc AS p
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+	JOIN pg_catalog.pg_depend AS d ON d.classid = 'pg_catalog.pg_proc'::regclass::oid AND d.objid = p.oid
+	LEFT JOIN pg_catalog.pg_type AS t ON d.refclassid = 'pg_catalog.pg_type'::regclass::oid AND d.refobjid = t.oid
+	LEFT JOIN pg_catalog.pg_namespace AS tn ON tn.oid = t.typnamespace
+	LEFT JOIN pg_catalog.pg_proc AS dp ON d.refclassid = 'pg_catalog.pg_proc'::regclass::oid AND d.refobjid = dp.oid
+	LEFT JOIN pg_catalog.pg_namespace AS dn ON dn.oid = dp.pronamespace
+WHERE
+	p.prokind = 'f'
+	AND n.nspname IN (%s)
+	AND d.deptype IN ('n', 'a')
+	AND d.refobjid <> p.oid
+	AND (t.oid IS NOT NULL OR dp.oid IS NOT NULL)
+ORDER BY
+	n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), ref_kind, ref_schema, ref_name
 `
 	triggersQuery = `
 SELECT

@@ -520,6 +520,7 @@ func TestDiff_SchemaDiff(t *testing.T) {
 			&Function{Name: "dropped_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
 			&Function{Name: "modified_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
 			&Function{Name: "unchanged_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
+			&Function{Name: "modified_func_attrs", Args: "integer", Returns: "SETOF integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
 		)
 	to := schema.New("public").AddTables(schema.NewTable("users").AddColumns(schema.NewIntColumn("t2_id", "int")), schema.NewTable("groups")).
 		AddObjects(
@@ -529,6 +530,7 @@ func TestDiff_SchemaDiff(t *testing.T) {
 			&Function{Name: "modified_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1 + 1", Volatility: "VOLATILE"},
 			&Function{Name: "unchanged_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
 			&Function{Name: "added_func", Args: "integer", Returns: "integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE"},
+			&Function{Name: "modified_func_attrs", Args: "integer", Returns: "SETOF integer", Lang: "sql", Body: "SELECT $1", Volatility: "VOLATILE", Cost: func() *float64 { v := 500.0; return &v }(), Rows: func() *float64 { v := 50.0; return &v }(), Parallel: "SAFE", Set: []FunctionSet{{Name: "search_path", Value: "public"}}},
 		)
 	changes, err := drv.SchemaDiff(from, to)
 	require.NoError(t, err)
@@ -537,6 +539,7 @@ func TestDiff_SchemaDiff(t *testing.T) {
 		&schema.ModifyObject{From: from.Objects[1], To: to.Objects[0]},
 		&schema.DropObject{O: from.Objects[3]},
 		&schema.ModifyObject{From: from.Objects[4], To: to.Objects[3]},
+		&schema.ModifyObject{From: from.Objects[6], To: to.Objects[6]},
 		&schema.AddObject{O: to.Objects[2]},
 		&schema.AddObject{O: to.Objects[5]},
 		&schema.ModifyTable{T: to.Tables[0], Changes: []schema.Change{&schema.AddColumn{C: to.Tables[0].Columns[0]}}},

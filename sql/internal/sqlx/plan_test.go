@@ -186,10 +186,42 @@ func TestSortChanges_WithViewDeps(t *testing.T) {
 	s := schema.New("public")
 	users := schema.NewTable("users").SetSchema(s)
 	v := schema.NewView("active_users", "SELECT * FROM users").SetSchema(s).AddDeps(users)
+	v2 := schema.NewView("active_user_names", "SELECT name FROM active_users").SetSchema(s).AddDeps(v)
 
 	add := []schema.Change{&schema.AddView{V: v}, &schema.AddTable{T: users}}
 	require.Equal(t, []schema.Change{add[1], add[0]}, SortChanges(add, nil))
 
 	drop := []schema.Change{&schema.DropTable{T: users}, &schema.DropView{V: v}}
 	require.Equal(t, []schema.Change{drop[1], drop[0]}, SortChanges(drop, nil))
+
+	add = []schema.Change{&schema.AddView{V: v2}, &schema.AddView{V: v}, &schema.AddTable{T: users}}
+	require.Equal(t, []schema.Change{add[2], add[1], add[0]}, SortChanges(add, nil))
+
+	drop = []schema.Change{&schema.DropTable{T: users}, &schema.DropView{V: v}, &schema.DropView{V: v2}}
+	require.Equal(t, []schema.Change{drop[2], drop[1], drop[0]}, SortChanges(drop, nil))
+}
+
+func TestSortChanges_WithObjectDeps(t *testing.T) {
+	s := schema.New("public")
+	e := &schema.EnumType{T: "state", Schema: s}
+	f := &depObject{deps: []schema.Object{e}}
+	v := schema.NewView("state_labels", "SELECT state_label(state)").SetSchema(s).AddDeps(f)
+
+	add := []schema.Change{&schema.AddObject{O: f}, &schema.AddObject{O: e}}
+	require.Equal(t, []schema.Change{add[1], add[0]}, SortChanges(add, nil))
+
+	drop := []schema.Change{&schema.DropObject{O: e}, &schema.DropObject{O: f}}
+	require.Equal(t, []schema.Change{drop[1], drop[0]}, SortChanges(drop, nil))
+
+	drop = []schema.Change{&schema.DropObject{O: f}, &schema.DropView{V: v}}
+	require.Equal(t, []schema.Change{drop[1], drop[0]}, SortChanges(drop, nil))
+}
+
+type depObject struct {
+	schema.Object
+	deps []schema.Object
+}
+
+func (d *depObject) ObjectDeps() []schema.Object {
+	return d.deps
 }

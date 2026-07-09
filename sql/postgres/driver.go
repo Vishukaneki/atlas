@@ -778,6 +778,10 @@ func functionChanged(f1, f2 *Function) bool {
 		f1.Volatility != f2.Volatility ||
 		f1.SecurityDefiner != f2.SecurityDefiner ||
 		f1.Strict != f2.Strict ||
+		!reflect.DeepEqual(f1.Cost, f2.Cost) ||
+		!reflect.DeepEqual(f1.Rows, f2.Rows) ||
+		f1.Parallel != f2.Parallel ||
+		!reflect.DeepEqual(f1.Set, f2.Set) ||
 		!reflect.DeepEqual(f1.Attrs, f2.Attrs) ||
 		sqlx.BodyDefChanged(f1.Body, f2.Body)
 }

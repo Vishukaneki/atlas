@@ -1,8 +1,8 @@
-# Postgres Driver View Support Documentation
+# Postgres Driver Support Documentation
 
-This document explains the production-grade view support added to the Postgres driver path. It focuses on how views move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
+This document explains the production-grade view, function, and trigger support added to the Postgres driver path. It focuses on how these objects move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
 
-The current implemented scope is ordinary Postgres views and a first pass for ordinary Postgres functions. Triggers, extensions, domains beyond the existing type support, procedures, and richer sequence handling are separate follow-up areas.
+The current implemented scope is ordinary Postgres views, ordinary Postgres functions, and ordinary table/view triggers. Extensions, procedures, domains beyond the existing type support, and richer sequence handling are separate follow-up areas.
 
 ## Scope
 
@@ -20,7 +20,7 @@ Implemented:
   - `security_invoker`
   - `check_option`
 - Generic diff support for adding, dropping, and modifying views.
-- Generic sorting support for declared view dependencies.
+- Generic sorting support for declared and catalog-inferred dependencies.
 - Postgres migration planning for creating, dropping, replacing, and renaming views.
 - SQLSpec/HCL support for `view` blocks.
 - Dev database normalization support for creating views in dev schemas.
@@ -31,15 +31,24 @@ Implemented:
   - diff through `AddObject`, `DropObject`, and `ModifyObject`
   - migration planning through `CREATE FUNCTION`, `CREATE OR REPLACE FUNCTION`, and `DROP FUNCTION`
   - SQLSpec/HCL `function` blocks
+- Function options for:
+  - `COST`
+  - `ROWS`
+  - `PARALLEL`
+  - function-local `SET` clauses
+- Table-owned trigger support:
+  - inspection through `InspectTriggers`
+  - diff through `AddTrigger`, `DropTrigger`, and `ModifyTrigger`
+  - migration planning through `CREATE TRIGGER` and `DROP TRIGGER`
+  - SQLSpec/HCL `trigger` blocks
+- Catalog-backed dependency inference for views, functions, and triggers.
 
 Not implemented in this pass:
 
 - Materialized views.
-- Dependency graph extraction from the database.
 - View ownership, grants, and privileges.
 - Procedures.
-- Function ownership, grants, privileges, costs, rows, support functions, leakproof, parallel safety, transforms, and SET configuration clauses.
-- Triggers.
+- Function ownership, grants, privileges, support functions, leakproof, and transforms.
 - Extensions as first-class `schema.Object` structs.
 - General sequence diffing beyond the existing identity/serial-related paths.
 
@@ -578,23 +587,32 @@ During marshal:
 - `View.Deps` is emitted back as `depends_on`.
 - Duplicate object names across schemas are qualified where needed.
 
-Current database inspection does not infer dependencies from Postgres catalogs. Dependencies are preserved when they are present in HCL or schema state, and inspected views now include SQL definition, comment, options, and column metadata.
+Database inspection now infers catalog-backed dependencies from Postgres and appends them to `View.Deps`, `Function.Deps`, and `Trigger.Deps` when the referenced objects were included in the inspected realm.
 
-The planner sorts declared dependencies:
+The dependency sources are:
+
+- views: `pg_rewrite` plus `pg_depend`
+- functions: `pg_depend` references to known types and functions
+- triggers: direct `pg_trigger.tgrelid` and `pg_trigger.tgfoid`
+
+The planner sorts declared and inferred dependencies:
 
 - `AddView` waits for its declared table/view/object dependencies.
+- `AddObject` waits for driver-specific object dependencies such as function type/function deps.
+- `AddTrigger` waits for its table and function.
 - `DropTable` waits for declared dependent `DropView` changes.
+- `DropObject` waits for dependent views, functions, and triggers to be dropped or modified first.
 - `DropView` chains are ordered when one view declares a dependency on another.
 - `DropSchema` waits for views in that schema to be dropped.
 
-This improves migration ordering when `View.Deps` is present. It is not the same as full database dependency inference; inspected views still need a catalog dependency pass to populate `View.Deps` automatically.
+This is intentionally catalog-backed, not SQL-body parsing. If a function uses dynamic SQL or otherwise references objects Postgres does not expose through `pg_depend`, model it explicitly with HCL `depends_on`.
 
 ## Tests
 
 The implementation is covered in these areas:
 
 - `sql/postgres/inspect_test.go`
-  - Verifies that `InspectViews` queries and populates views, columns, and options.
+  - Verifies that inspection populates views, columns, options, functions, triggers, and inferred dependencies.
 - `sql/postgres/diff_test.go`
   - Verifies add, drop, and modify view diff changes.
 - `sql/postgres/migrate_test.go`
@@ -602,13 +620,13 @@ The implementation is covered in these areas:
 - `sql/postgres/sqlspec_test.go`
   - Verifies HCL to schema and schema to HCL view round trips.
 - `sql/internal/sqlx/plan_test.go`
-  - Verifies view dependency sorting for add/drop changes.
+  - Verifies view and driver-object dependency sorting for add/drop changes.
 
 Commands used for verification:
 
 ```sh
-GOCACHE=/Users/mac/Downloads/atlas-master/.gocache go test ./sql/schema ./sql/internal/sqlx ./sql/internal/specutil ./sql/postgres
-GOCACHE=/Users/mac/Downloads/atlas-master/.gocache go test ./sql/...
+GOCACHE=/private/tmp/atlas-gocache go test ./sql/schema ./sql/internal/sqlx ./sql/internal/specutil ./sql/postgres
+GOCACHE=/private/tmp/atlas-gocache go test ./sql/...
 ```
 
 Both passed after the view support changes.
@@ -688,8 +706,17 @@ type Function struct {
     Volatility      string
     SecurityDefiner bool
     Strict          bool
+    Cost            *float64
+    Rows            *float64
+    Parallel        string
+    Set             []FunctionSet
     Attrs           []schema.Attr
     Deps            []schema.Object
+}
+
+type FunctionSet struct {
+    Name  string
+    Value string
 }
 ```
 
@@ -729,6 +756,11 @@ It returns:
 - volatility
 - strict flag
 - security definer flag
+- cost from `pg_proc.procost`
+- rows from `pg_proc.prorows`
+- whether the function returns a set, used to suppress default `ROWS`
+- parallel safety from `pg_proc.proparallel`
+- local configuration from `pg_proc.proconfig`
 - comment
 
 Only ordinary functions are included:
@@ -760,6 +792,10 @@ If the identity is the same, Atlas emits `schema.ModifyObject` when any of these
 - volatility
 - security definer flag
 - strict flag
+- cost
+- rows
+- parallel safety
+- local SET clauses
 - comment attrs
 - function body, using `BodyDefChanged`
 
@@ -768,7 +804,7 @@ If the identity is the same, Atlas emits `schema.ModifyObject` when any of these
 Add:
 
 ```sql
-CREATE FUNCTION "public"."add_one" (n integer) RETURNS integer LANGUAGE "sql" IMMUTABLE STRICT AS 'SELECT n + 1'
+CREATE FUNCTION "public"."add_one" (n integer) RETURNS SETOF integer LANGUAGE "sql" IMMUTABLE STRICT PARALLEL SAFE COST 500 ROWS 50 SET search_path = 'public' AS 'SELECT n + 1'
 ```
 
 Modify:
@@ -797,16 +833,30 @@ schema "public" {}
 function "add_one" {
   schema     = schema.public
   args       = "n integer"
-  returns    = "integer"
+  returns    = "SETOF integer"
   language   = "sql"
   as         = "SELECT n + 1"
   volatility = "immutable"
   strict     = true
+  cost       = 500
+  rows       = 50
+  parallel   = "safe"
   comment    = "adds one"
+  set "search_path" {
+    value = "public"
+  }
 }
 ```
 
 The `args` field is intentionally raw Postgres function identity syntax. This keeps the first implementation small and accurate for `CREATE FUNCTION` and `DROP FUNCTION`.
+
+The driver suppresses Postgres defaults during inspection/HCL conversion:
+
+- default `COST` is `100`, except C/internal language functions where it is `1`
+- default `ROWS` is `1000`, and only matters for set-returning functions
+- default `PARALLEL` is `UNSAFE`
+
+That keeps generated HCL from filling up with default noise while still preserving non-default behavior.
 
 ## Trigger Support
 
@@ -951,16 +1001,15 @@ Other future view attributes, if needed, should follow the same path: inspect, s
 
 ### Dependency Inference
 
-Inspected views currently do not populate `View.Deps` from Postgres catalogs.
+Inspected objects populate dependencies from Postgres catalogs where the relationship is directly exposed:
 
-Potential source:
+- views to tables/views/functions through `pg_rewrite` and `pg_depend`
+- functions to known types/functions through `pg_depend`
+- triggers to their table and execute function through `pg_trigger`
 
-- `pg_depend`
-- `pg_rewrite`
-- `pg_class`
-- `pg_namespace`
+Dependencies are only linked when the referenced object exists in the inspected realm. References to system objects, extension internals, uninspected schemas, or unsupported object types are skipped.
 
-This is useful for ordering complex view graphs, but it should be added carefully because Postgres dependency catalogs can include internal rewrite-rule dependencies.
+This does not parse function bodies. Dynamic SQL and dependencies Postgres does not record in `pg_depend` still need explicit HCL `depends_on`.
 
 ### Rename Detection
 
@@ -969,6 +1018,19 @@ This is useful for ordering complex view graphs, but it should be added carefull
 Current behavior for renamed views is drop plus add.
 
 Rename inference would need heuristics such as matching identical definitions across removed and added views. That is intentionally not included yet because incorrect rename detection can be worse than a conservative drop/add plan.
+
+### Function Follow-Ups
+
+The function implementation covers ordinary function DDL, comments, cost, rows, parallel safety, strict/security-definer flags, and local `SET` clauses.
+
+Still not modeled:
+
+- `LEAKPROOF`
+- `SUPPORT`
+- `TRANSFORM`
+- ownership and privileges
+- procedures
+- aggregates as managed function-like objects
 
 ### Trigger Follow-Ups
 

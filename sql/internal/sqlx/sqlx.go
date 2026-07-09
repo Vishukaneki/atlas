@@ -765,6 +765,8 @@ func dependsOn(c1, c2 schema.Change, _ SortOptions) bool {
 			return c1.T.Func != nil && c1.T.Func == c2.To
 		}
 		return depOfAdd(c1.T.Deps, c2)
+	case *schema.AddObject:
+		return depOfAdd(objectDeps(c1.O), c2)
 	case *schema.DropTable:
 		// If it is a drop of a table, the change must occur
 		// after all resources that rely on it will be dropped.
@@ -811,6 +813,8 @@ func dependsOn(c1, c2 schema.Change, _ SortOptions) bool {
 		return depOfDrop(c1.V, c2)
 	case *schema.ModifyTrigger:
 		return dependsOn(&schema.AddTrigger{T: c1.To}, c2, SortOptions{})
+	case *schema.ModifyObject:
+		return depOfAdd(objectDeps(c1.To), c2)
 	case *schema.ModifyTable:
 		switch c2 := c2.(type) {
 		case *schema.AddTable:
@@ -862,6 +866,9 @@ func dependsOn(c1, c2 schema.Change, _ SortOptions) bool {
 		}
 		return depOfAdd(c1.T.Deps, c2)
 	case *schema.DropObject:
+		if depOfDrop(c1.O, c2) {
+			return true
+		}
 		if tr, ok := c2.(*schema.DropTrigger); ok {
 			return tr.T.Func != nil && c1.O == tr.T.Func
 		}

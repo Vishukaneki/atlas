@@ -1914,11 +1914,15 @@ func TestPlanFunctions(t *testing.T) {
 			Name:       "add_one",
 			Schema:     s,
 			Args:       "n integer",
-			Returns:    "integer",
+			Returns:    "SETOF integer",
 			Lang:       "sql",
 			Body:       "SELECT n + 1",
 			Volatility: "IMMUTABLE",
 			Strict:     true,
+			Cost:       func() *float64 { v := 500.0; return &v }(),
+			Rows:       func() *float64 { v := 50.0; return &v }(),
+			Parallel:   "SAFE",
+			Set:        []FunctionSet{{Name: "search_path", Value: "public"}},
 			Attrs:      []schema.Attr{&schema.Comment{Text: "adds one"}},
 		}},
 		&schema.ModifyObject{
@@ -1929,7 +1933,7 @@ func TestPlanFunctions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, changes.Changes, 4)
-	require.Equal(t, `CREATE FUNCTION "public"."add_one" (n integer) RETURNS integer LANGUAGE "sql" IMMUTABLE STRICT AS 'SELECT n + 1'`, changes.Changes[0].Cmd)
+	require.Equal(t, `CREATE FUNCTION "public"."add_one" (n integer) RETURNS SETOF integer LANGUAGE "sql" IMMUTABLE STRICT PARALLEL SAFE COST 500 ROWS 50 SET search_path = 'public' AS 'SELECT n + 1'`, changes.Changes[0].Cmd)
 	require.Equal(t, `DROP FUNCTION "public"."add_one" (n integer)`, changes.Changes[0].Reverse)
 	require.Equal(t, `COMMENT ON FUNCTION "public"."add_one" (n integer) IS 'adds one'`, changes.Changes[1].Cmd)
 	require.Equal(t, `CREATE OR REPLACE FUNCTION "public"."f" (integer) RETURNS integer LANGUAGE "sql" STABLE SECURITY DEFINER AS 'SELECT $1 + 1'`, changes.Changes[2].Cmd)

@@ -20,18 +20,20 @@ import (
 
 // Single table queries used by the different tests.
 var (
-	queryFKs         = sqltest.Escape(fmt.Sprintf(fksQuery, "$2"))
-	queryEnums       = sqltest.Escape(fmt.Sprintf(enumsQuery, "$1"))
-	queryTables      = sqltest.Escape(fmt.Sprintf(tablesQuery, "$1"))
-	queryViews       = sqltest.Escape(fmt.Sprintf(viewsQuery, "$1"))
-	queryViewColumns = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2, $3"))
-	queryFunctions   = sqltest.Escape(fmt.Sprintf(functionsQuery, "$1"))
-	queryTriggers    = sqltest.Escape(fmt.Sprintf(triggersQuery, "$1"))
-	queryChecks      = sqltest.Escape(fmt.Sprintf(checksQuery, "$2"))
-	queryColumns     = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2"))
-	queryCRDBColumns = sqltest.Escape(fmt.Sprintf(crdbColumnsQuery, "$2"))
-	queryIndexes     = sqltest.Escape(fmt.Sprintf(indexesAbove15, "$2"))
-	queryCRDBIndexes = sqltest.Escape(fmt.Sprintf(crdbIndexesQuery, "$2"))
+	queryFKs          = sqltest.Escape(fmt.Sprintf(fksQuery, "$2"))
+	queryEnums        = sqltest.Escape(fmt.Sprintf(enumsQuery, "$1"))
+	queryTables       = sqltest.Escape(fmt.Sprintf(tablesQuery, "$1"))
+	queryViews        = sqltest.Escape(fmt.Sprintf(viewsQuery, "$1"))
+	queryViewDeps     = sqltest.Escape(fmt.Sprintf(viewDepsQuery, "$1"))
+	queryViewColumns  = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2, $3"))
+	queryFunctions    = sqltest.Escape(fmt.Sprintf(functionsQuery, "$1"))
+	queryFunctionDeps = sqltest.Escape(fmt.Sprintf(functionDepsQuery, "$1"))
+	queryTriggers     = sqltest.Escape(fmt.Sprintf(triggersQuery, "$1"))
+	queryChecks       = sqltest.Escape(fmt.Sprintf(checksQuery, "$2"))
+	queryColumns      = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2"))
+	queryCRDBColumns  = sqltest.Escape(fmt.Sprintf(crdbColumnsQuery, "$2"))
+	queryIndexes      = sqltest.Escape(fmt.Sprintf(indexesAbove15, "$2"))
+	queryCRDBIndexes  = sqltest.Escape(fmt.Sprintf(crdbIndexesQuery, "$2"))
 )
 
 func TestDriver_InspectTable(t *testing.T) {
@@ -570,6 +572,9 @@ func TestDriver_InspectViews(t *testing.T) {
  active_users | name        | text      | text        | YES         |                |                          |                   |                    |               |               |                    |                | NO          |                |                    |               |                     |                       |         | b       |         |  25 |      2
  user_names   | name        | text      | text        | YES         |                |                          |                   |                    |               |               |                    |                | NO          |                |                    |               |                     |                       |         | b       |         |  25 |      1
 `))
+	m.ExpectQuery(queryViewDeps).
+		WithArgs("public").
+		WillReturnRows(sqlmock.NewRows([]string{"view_schema", "view_name", "ref_schema", "ref_name", "ref_kind", "ref_relkind", "ref_function_arguments"}))
 	s, err := drv.InspectSchema(context.Background(), "public", &schema.InspectOptions{
 		Mode: schema.InspectSchemas | schema.InspectViews,
 	})
@@ -607,10 +612,13 @@ func TestDriver_InspectFuncs(t *testing.T) {
 	m.ExpectQuery(queryFunctions).
 		WithArgs("public").
 		WillReturnRows(sqltest.Rows(`
- function_schema | function_name | function_arguments | function_result | function_language | function_body | function_volatility | security_definer | strict | comment
------------------+---------------+--------------------+-----------------+-------------------+---------------+---------------------+------------------+--------+----------------
- public          | add_one       | n integer          | integer         | sql               | SELECT n + 1  | IMMUTABLE           | false            | true   | adds one
+ function_schema | function_name | function_arguments | function_result | function_language | function_body | function_volatility | security_definer | strict | cost | rows | returns_set | parallel | config             | comment
+-----------------+---------------+--------------------+-----------------+-------------------+---------------+---------------------+------------------+--------+------+------+-------------+----------+--------------------+----------------
+ public          | add_one       | n integer          | SETOF integer   | sql               | SELECT n + 1  | IMMUTABLE           | false            | true   |  500 |   50 | true        | SAFE     | search_path=public | adds one
 `))
+	m.ExpectQuery(queryFunctionDeps).
+		WithArgs("public").
+		WillReturnRows(sqlmock.NewRows([]string{"function_schema", "function_name", "function_arguments", "ref_schema", "ref_name", "ref_kind", "ref_type_kind", "ref_function_arguments"}))
 	s, err := drv.InspectSchema(context.Background(), "public", &schema.InspectOptions{
 		Mode: schema.InspectSchemas | schema.InspectFuncs,
 	})
@@ -621,11 +629,15 @@ func TestDriver_InspectFuncs(t *testing.T) {
 			Name:       "add_one",
 			Schema:     s,
 			Args:       "n integer",
-			Returns:    "integer",
+			Returns:    "SETOF integer",
 			Lang:       "sql",
 			Body:       "SELECT n + 1",
 			Volatility: "IMMUTABLE",
 			Strict:     true,
+			Cost:       func() *float64 { v := 500.0; return &v }(),
+			Rows:       func() *float64 { v := 50.0; return &v }(),
+			Parallel:   "SAFE",
+			Set:        []FunctionSet{{Name: "search_path", Value: "public"}},
 			Attrs:      []schema.Attr{&schema.Comment{Text: "adds one"}},
 		}))
 		return r.Schemas[0]
@@ -663,8 +675,45 @@ func TestDriver_InspectTriggers(t *testing.T) {
 		Func:       fn,
 		Args:       []string{"updated_at"},
 		Attrs:      []schema.Attr{&schema.Comment{Text: "touch timestamp"}},
-		Deps:       []schema.Object{fn},
+		Deps:       []schema.Object{users, fn},
 	}, users.Triggers[0])
+}
+
+func TestDriver_InspectDependencies(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	mk := mock{m}
+	mk.version("130000")
+	drv, err := Open(db)
+	require.NoError(t, err)
+	s := schema.New("public")
+	users := schema.NewTable("users")
+	active := schema.NewView("active_users", "SELECT * FROM users")
+	activeNames := schema.NewView("active_names", "SELECT name FROM active_users")
+	state := &schema.EnumType{T: "state", Schema: s}
+	email := &DomainType{T: "email", Schema: s}
+	address := &CompositeType{T: "address", Schema: s}
+	normalize := &Function{Name: "normalize", Schema: s, Args: "text"}
+	label := &Function{Name: "state_label", Schema: s, Args: "state"}
+	r := schema.NewRealm(s.AddTables(users).AddViews(active, activeNames).AddObjects(state, email, address, normalize, label))
+	m.ExpectQuery(queryViewDeps).
+		WithArgs("public").
+		WillReturnRows(sqlmock.NewRows([]string{"view_schema", "view_name", "ref_schema", "ref_name", "ref_kind", "ref_relkind", "ref_function_arguments"}).
+			AddRow("public", "active_users", "public", "users", "relation", "r", nil).
+			AddRow("public", "active_users", "public", "normalize", "function", nil, "text").
+			AddRow("public", "active_names", "public", "active_users", "relation", "v", nil))
+	m.ExpectQuery(queryFunctionDeps).
+		WithArgs("public").
+		WillReturnRows(sqlmock.NewRows([]string{"function_schema", "function_name", "function_arguments", "ref_schema", "ref_name", "ref_kind", "ref_type_kind", "ref_function_arguments"}).
+			AddRow("public", "state_label", "state", "public", "state", "type", "e", nil).
+			AddRow("public", "state_label", "state", "public", "email", "type", "d", nil).
+			AddRow("public", "state_label", "state", "public", "address", "type", "c", nil).
+			AddRow("public", "state_label", "state", "public", "normalize", "function", nil, "text"))
+
+	require.NoError(t, (&inspect{conn: drv.(*Driver).conn}).dependencies(context.Background(), r, schema.InspectViews|schema.InspectFuncs))
+	require.Equal(t, []schema.Object{users, normalize}, active.Deps)
+	require.Equal(t, []schema.Object{active}, activeNames.Deps)
+	require.Equal(t, []schema.Object{state, email, address, normalize}, label.Deps)
 }
 
 func TestDriver_Realm(t *testing.T) {

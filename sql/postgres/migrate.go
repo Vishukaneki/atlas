@@ -1542,6 +1542,18 @@ func (s *state) createFunction(cmd string, f *Function) string {
 	if f.SecurityDefiner {
 		b.P("SECURITY DEFINER")
 	}
+	if f.Parallel != "" {
+		b.P("PARALLEL", f.Parallel)
+	}
+	if f.Cost != nil {
+		b.P("COST", strconv.FormatFloat(*f.Cost, 'f', -1, 64))
+	}
+	if f.Rows != nil {
+		b.P("ROWS", strconv.FormatFloat(*f.Rows, 'f', -1, 64))
+	}
+	for _, set := range f.Set {
+		b.P("SET", set.Name, "=").P(quote(set.Value))
+	}
 	return b.P("AS").P(quote(f.Body)).String()
 }
 

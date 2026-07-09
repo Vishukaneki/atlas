@@ -479,6 +479,11 @@ type (
 		DependsOn(change, other schema.Change) bool
 		DependencyOf(change, other schema.Change) bool
 	}
+	// ObjectDepser can be implemented by driver-specific schema objects
+	// to expose their declared dependencies to the generic change sorter.
+	ObjectDepser interface {
+		ObjectDeps() []schema.Object
+	}
 	// RowTyper can be implemented by a type to determine if its source
 	// is a regular table (e.g., row types).
 	RowTyper interface {
@@ -533,8 +538,19 @@ func depOfDrop(o schema.Object, c schema.Change) bool {
 		if c.T.Func != nil {
 			deps = append(deps, c.T.Func)
 		}
+	case *schema.ModifyObject:
+		deps = objectDeps(c.From)
+	case *schema.DropObject:
+		deps = objectDeps(c.O)
 	}
 	return slices.Contains(deps, o)
+}
+
+func objectDeps(o schema.Object) []schema.Object {
+	if d, ok := o.(ObjectDepser); ok {
+		return d.ObjectDeps()
+	}
+	return nil
 }
 
 // depOfAdd checks if the given change is a creation of a resource exists in the given list.

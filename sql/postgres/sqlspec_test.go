@@ -464,13 +464,19 @@ schema "public" {}
 function "add_one" {
   schema           = schema.public
   args             = "n integer"
-  returns          = "integer"
+  returns          = "SETOF integer"
   language         = "sql"
   volatility       = "immutable"
   strict           = true
   security_definer = true
+  cost             = 500
+  rows             = 50
+  parallel         = "safe"
   as               = "SELECT n + 1"
   comment          = "adds one"
+  set "search_path" {
+    value = "public"
+  }
 }
 `
 	)
@@ -479,12 +485,16 @@ function "add_one" {
 	fn := s.Objects[0].(*Function)
 	require.Equal(t, "add_one", fn.Name)
 	require.Equal(t, "n integer", fn.Args)
-	require.Equal(t, "integer", fn.Returns)
+	require.Equal(t, "SETOF integer", fn.Returns)
 	require.Equal(t, "sql", fn.Lang)
 	require.Equal(t, "SELECT n + 1", fn.Body)
 	require.Equal(t, "IMMUTABLE", fn.Volatility)
 	require.True(t, fn.SecurityDefiner)
 	require.True(t, fn.Strict)
+	require.Equal(t, func() *float64 { v := 500.0; return &v }(), fn.Cost)
+	require.Equal(t, func() *float64 { v := 50.0; return &v }(), fn.Rows)
+	require.Equal(t, "SAFE", fn.Parallel)
+	require.Equal(t, []FunctionSet{{Name: "search_path", Value: "public"}}, fn.Set)
 	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "adds one"}}, fn.Attrs)
 }
 
@@ -494,11 +504,15 @@ func TestMarshalSpec_Function(t *testing.T) {
 		Name:       "add_one",
 		Schema:     s,
 		Args:       "n integer",
-		Returns:    "integer",
+		Returns:    "SETOF integer",
 		Lang:       "sql",
 		Body:       "SELECT n + 1",
 		Volatility: "IMMUTABLE",
 		Strict:     true,
+		Cost:       func() *float64 { v := 500.0; return &v }(),
+		Rows:       func() *float64 { v := 50.0; return &v }(),
+		Parallel:   "SAFE",
+		Set:        []FunctionSet{{Name: "search_path", Value: "public"}},
 		Attrs:      []schema.Attr{&schema.Comment{Text: "adds one"}},
 	})
 
@@ -507,12 +521,18 @@ func TestMarshalSpec_Function(t *testing.T) {
 	require.Equal(t, `function "add_one" {
   schema     = schema.public
   args       = "n integer"
-  returns    = "integer"
+  returns    = "SETOF integer"
   language   = "sql"
   as         = "SELECT n + 1"
   volatility = "immutable"
   strict     = true
+  cost       = 500
+  rows       = 50
+  parallel   = "safe"
   comment    = "adds one"
+  set "search_path" {
+    value = "public"
+  }
 }
 schema "public" {
 }
