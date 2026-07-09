@@ -98,6 +98,14 @@ func (s *state) plan(changes []schema.Change) error {
 			s.renameView(c)
 		case *schema.DropView:
 			s.dropView(c)
+		case *schema.AddTrigger:
+			s.addTrigger(c)
+		case *schema.ModifyTrigger:
+			s.modifyTrigger(c)
+		case *schema.RenameTrigger:
+			s.renameTrigger(c)
+		case *schema.DropTrigger:
+			s.dropTrigger(c)
 		case *schema.AddObject:
 			err = s.addObject(c)
 		case *schema.ModifyObject:
@@ -359,12 +367,76 @@ func (s *state) renameView(rename *schema.RenameView) {
 	})
 }
 
+func (s *state) addTrigger(add *schema.AddTrigger) {
+	create, drop := s.createDropTrigger(add.T)
+	s.append(&migrate.Change{
+		Cmd:     create,
+		Source:  add,
+		Comment: fmt.Sprintf("create %q trigger", add.T.Name),
+		Reverse: drop,
+	})
+	if c := (schema.Comment{}); sqlx.Has(add.T.Attrs, &c) {
+		s.append(s.triggerComment(add, add.T, c.Text, ""))
+	}
+}
+
+func (s *state) dropTrigger(drop *schema.DropTrigger) {
+	create, dropT := s.createDropTrigger(drop.T)
+	if sqlx.Has(drop.Extra, &schema.IfExists{}) {
+		dropT = s.Build("DROP TRIGGER").P("IF EXISTS").Ident(drop.T.Name).P("ON").Table(drop.T.Table).String()
+	}
+	s.append(&migrate.Change{
+		Cmd:     dropT,
+		Source:  drop,
+		Comment: fmt.Sprintf("drop %q trigger", drop.T.Name),
+		Reverse: create,
+	})
+}
+
+func (s *state) modifyTrigger(modify *schema.ModifyTrigger) {
+	create, _ := s.createDropTrigger(modify.To)
+	_, drop := s.createDropTrigger(modify.From)
+	recreate, _ := s.createDropTrigger(modify.From)
+	_, rdrop := s.createDropTrigger(modify.To)
+	s.append(&migrate.Change{
+		Cmd:     drop,
+		Source:  modify,
+		Comment: fmt.Sprintf("drop %q trigger for modification", modify.From.Name),
+		Reverse: recreate,
+	})
+	s.append(&migrate.Change{
+		Cmd:     create,
+		Source:  modify,
+		Comment: fmt.Sprintf("create modified %q trigger", modify.To.Name),
+		Reverse: rdrop,
+	})
+	if change := sqlx.CommentDiff(modify.From.Attrs, modify.To.Attrs); change != nil {
+		from, to, err := commentChange(change)
+		if err != nil {
+			return
+		}
+		s.append(s.triggerComment(modify, modify.To, to, from))
+	}
+}
+
+func (s *state) renameTrigger(rename *schema.RenameTrigger) {
+	s.append(&migrate.Change{
+		Cmd:     s.Build("ALTER TRIGGER").Ident(rename.From.Name).P("ON").Table(rename.From.Table).P("RENAME TO").Ident(rename.To.Name).String(),
+		Source:  rename,
+		Comment: fmt.Sprintf("rename %q trigger to %q", rename.From.Name, rename.To.Name),
+		Reverse: s.Build("ALTER TRIGGER").Ident(rename.To.Name).P("ON").Table(rename.To.Table).P("RENAME TO").Ident(rename.From.Name).String(),
+	})
+}
+
 // modifyTable builds the statements that bring the table into its modified state.
 func (s *state) modifyTable(modify *schema.ModifyTable) error {
 	var (
 		alter   []schema.Change
 		addI    []*schema.AddIndex
 		dropI   []*schema.DropIndex
+		addT    []*schema.AddTrigger
+		dropT   []*schema.DropTrigger
+		renameT []*schema.RenameTrigger
 		changes []*migrate.Change
 	)
 	for _, change := range skipAutoChanges(modify.Changes) {
@@ -496,9 +568,21 @@ func (s *state) modifyTable(modify *schema.ModifyTable) error {
 				Cmd:     b.Ident(change.From.Name).P("TO").Ident(change.To.Name).String(),
 				Reverse: r.Ident(change.To.Name).P("TO").Ident(change.From.Name).String(),
 			})
+		case *schema.AddTrigger:
+			addT = append(addT, change)
+		case *schema.DropTrigger:
+			dropT = append(dropT, change)
+		case *schema.ModifyTrigger:
+			dropT = append(dropT, &schema.DropTrigger{T: change.From})
+			addT = append(addT, &schema.AddTrigger{T: change.To})
+		case *schema.RenameTrigger:
+			renameT = append(renameT, change)
 		default:
 			alter = append(alter, change)
 		}
+	}
+	for _, tr := range dropT {
+		s.dropTrigger(tr)
 	}
 	if err := s.dropIndexes(modify, modify.T, dropI...); err != nil {
 		return err
@@ -510,6 +594,12 @@ func (s *state) modifyTable(modify *schema.ModifyTable) error {
 	}
 	if err := s.addIndexes(modify, modify.T, addI...); err != nil {
 		return err
+	}
+	for _, tr := range addT {
+		s.addTrigger(tr)
+	}
+	for _, tr := range renameT {
+		s.renameTrigger(tr)
 	}
 	s.append(changes...)
 	return nil
@@ -904,6 +994,16 @@ func (s *state) viewComment(src schema.Change, v *schema.View, to, from string) 
 		Cmd:     b.Clone().P(quote(to)).String(),
 		Source:  src,
 		Comment: fmt.Sprintf("set comment to view: %q", v.Name),
+		Reverse: b.Clone().P(quote(from)).String(),
+	}
+}
+
+func (s *state) triggerComment(src schema.Change, t *schema.Trigger, to, from string) *migrate.Change {
+	b := s.Build("COMMENT ON TRIGGER").Ident(t.Name).P("ON").Table(t.Table).P("IS")
+	return &migrate.Change{
+		Cmd:     b.Clone().P(quote(to)).String(),
+		Source:  src,
+		Comment: fmt.Sprintf("set comment to trigger: %q", t.Name),
 		Reverse: b.Clone().P(quote(from)).String(),
 	}
 }
@@ -1377,6 +1477,52 @@ func (s *state) createDropEnum(e *schema.EnumType) (string, string) {
 
 func (s *state) createDropFunction(f *Function) (string, string) {
 	return s.createFunction("CREATE FUNCTION", f), s.Build("DROP FUNCTION").P(s.functionSignature(f)).String()
+}
+
+func (s *state) createDropTrigger(t *schema.Trigger) (string, string) {
+	return s.createTrigger(t), s.Build("DROP TRIGGER").Ident(t.Name).P("ON").Table(t.Table).String()
+}
+
+func (s *state) createTrigger(t *schema.Trigger) string {
+	if t.Def != "" && t.ActionTime == "" && len(t.Events) == 0 && t.Func == nil {
+		return t.Def
+	}
+	b := s.Build("CREATE TRIGGER").Ident(t.Name)
+	if t.ActionTime != "" {
+		b.P(strings.ToUpper(t.ActionTime))
+	}
+	for i, e := range t.Events {
+		if i > 0 {
+			b.P("OR")
+		}
+		b.P(strings.ToUpper(e))
+	}
+	b.P("ON").Table(t.Table)
+	if t.ForEach != "" {
+		b.P("FOR EACH").P(strings.ToUpper(t.ForEach))
+	}
+	if t.When != "" {
+		b.P("WHEN").Wrap(func(b *sqlx.Builder) {
+			b.P(t.When)
+		})
+	}
+	return b.P("EXECUTE FUNCTION").P(s.triggerFunctionSignature(t)).String()
+}
+
+func (s *state) triggerFunctionSignature(t *schema.Trigger) string {
+	f, _ := t.Func.(*Function)
+	b := s.Build("")
+	if f != nil {
+		b.P(s.typeIdent(f.Schema, f.Name))
+	}
+	return b.Wrap(func(b *sqlx.Builder) {
+		for i, arg := range t.Args {
+			if i > 0 {
+				b.Comma()
+			}
+			b.P(quote(arg))
+		}
+	}).String()
 }
 
 func (s *state) createFunction(cmd string, f *Function) string {

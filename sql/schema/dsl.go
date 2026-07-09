@@ -147,6 +147,11 @@ func NewView(name, def string) *View {
 	return &View{Name: name, Def: def}
 }
 
+// NewTrigger creates a new Trigger with the given name.
+func NewTrigger(name string) *Trigger {
+	return &Trigger{Name: name}
+}
+
 // SetSchema sets the schema of the view.
 func (v *View) SetSchema(s *Schema) *View {
 	v.Schema = s
@@ -261,6 +266,39 @@ func (t *Table) AddForeignKeys(fks ...*ForeignKey) *Table {
 	}
 	t.ForeignKeys = append(t.ForeignKeys, fks...)
 	return t
+}
+
+// AddTriggers appends the given triggers to the table trigger list.
+func (t *Table) AddTriggers(triggers ...*Trigger) *Table {
+	for _, tr := range triggers {
+		tr.Table = t
+	}
+	t.Triggers = append(t.Triggers, triggers...)
+	return t
+}
+
+// SetTable sets the table of the trigger.
+func (tr *Trigger) SetTable(t *Table) *Trigger {
+	tr.Table = t
+	return tr
+}
+
+// SetFunc sets the function executed by the trigger.
+func (tr *Trigger) SetFunc(f Object) *Trigger {
+	tr.Func = f
+	return tr
+}
+
+// AddAttrs adds additional attributes to the trigger.
+func (tr *Trigger) AddAttrs(attrs ...Attr) *Trigger {
+	tr.Attrs = append(tr.Attrs, attrs...)
+	return tr
+}
+
+// AddDeps adds the given dependencies to the trigger.
+func (tr *Trigger) AddDeps(deps ...Object) *Trigger {
+	tr.Deps = append(tr.Deps, deps...)
+	return tr
 }
 
 // AddAttrs adds and additional attributes to the table.

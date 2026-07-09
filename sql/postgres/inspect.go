@@ -73,6 +73,11 @@ func (i *inspect) InspectRealm(ctx context.Context, opts *schema.InspectRealmOpt
 				return nil, err
 			}
 		}
+		if mode.Is(schema.InspectTriggers) {
+			if err := i.triggers(ctx, r); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return schema.ExcludeRealm(r, opts.Exclude)
 }
@@ -153,6 +158,11 @@ func (i *inspect) InspectSchema(ctx context.Context, name string, opts *schema.I
 	}
 	if mode.Is(schema.InspectFuncs) {
 		if err := i.functions(ctx, r); err != nil {
+			return nil, err
+		}
+	}
+	if mode.Is(schema.InspectTriggers) {
+		if err := i.triggers(ctx, r); err != nil {
 			return nil, err
 		}
 	}
@@ -319,6 +329,73 @@ func (i *inspect) functions(ctx context.Context, realm *schema.Realm) error {
 			f.Attrs = append(f.Attrs, &schema.Comment{Text: comment.String})
 		}
 		s.Objects = append(s.Objects, f)
+	}
+	return rows.Err()
+}
+
+func (i *inspect) triggers(ctx context.Context, realm *schema.Realm) error {
+	args := make([]any, 0, len(realm.Schemas))
+	for _, s := range realm.Schemas {
+		args = append(args, s.Name)
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(triggersQuery, nArgs(0, len(args))), args...)
+	if err != nil {
+		return fmt.Errorf("postgres: querying triggers: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			tSchema, tName, name, enabled, fSchema, fName, def string
+			tgtype                                             int
+			tgargs                                             []byte
+			fArgs, when, comment                               sql.NullString
+		)
+		if err := rows.Scan(&tSchema, &tName, &name, &tgtype, &enabled, &fSchema, &fName, &fArgs, &tgargs, &when, &def, &comment); err != nil {
+			return fmt.Errorf("postgres: scanning trigger: %w", err)
+		}
+		s, ok := realm.Schema(tSchema)
+		if !ok {
+			return fmt.Errorf("schema %q was not found in realm", tSchema)
+		}
+		t, ok := s.Table(tName)
+		if !ok {
+			return fmt.Errorf("table %q was not found in schema %q", tName, tSchema)
+		}
+		fs, ok := realm.Schema(fSchema)
+		if !ok {
+			return fmt.Errorf("schema %q was not found in realm", fSchema)
+		}
+		fn := &Function{Name: fName, Schema: fs, Args: fArgs.String}
+		if o, ok := fs.Object(func(o schema.Object) bool {
+			f, ok := o.(*Function)
+			return ok && sameFunction(f, fn)
+		}); ok {
+			fn = o.(*Function)
+		}
+		tr := &schema.Trigger{
+			Name:       name,
+			Table:      t,
+			Def:        def,
+			ActionTime: triggerActionTime(tgtype),
+			Events:     triggerEvents(tgtype),
+			ForEach:    triggerForEach(tgtype),
+			Func:       fn,
+			Args:       parseTriggerArgs(tgargs),
+			Deps:       []schema.Object{fn},
+		}
+		if when.Valid {
+			tr.When = when.String
+		}
+		if comment.Valid {
+			tr.Attrs = append(tr.Attrs, &schema.Comment{Text: comment.String})
+		}
+		if enabled != "" && enabled != "O" {
+			tr.Attrs = append(tr.Attrs, &TriggerEnabled{V: enabled})
+		}
+		t.Triggers = append(t.Triggers, tr)
 	}
 	return rows.Err()
 }
@@ -1277,6 +1354,12 @@ type (
 		Deps            []schema.Object
 	}
 
+	// TriggerEnabled describes a non-default Postgres trigger enabled mode.
+	TriggerEnabled struct {
+		schema.Attr
+		V string
+	}
+
 	// Concurrently describes the CONCURRENTLY clause to instruct Postgres to
 	// build or drop the index concurrently without blocking the current table.
 	// https://www.postgresql.org/docs/current/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY
@@ -1376,6 +1459,64 @@ func (f *Function) SpecType() string {
 // SpecName returns the name of the function.
 func (f *Function) SpecName() string {
 	return f.Name
+}
+
+const (
+	triggerTypeRow       = 1 << 0
+	triggerTypeBefore    = 1 << 1
+	triggerTypeInsert    = 1 << 2
+	triggerTypeDelete    = 1 << 3
+	triggerTypeUpdate    = 1 << 4
+	triggerTypeTruncate  = 1 << 5
+	triggerTypeInsteadOf = 1 << 6
+)
+
+func triggerActionTime(t int) string {
+	switch {
+	case t&triggerTypeBefore != 0:
+		return "BEFORE"
+	case t&triggerTypeInsteadOf != 0:
+		return "INSTEAD OF"
+	default:
+		return "AFTER"
+	}
+}
+
+func triggerForEach(t int) string {
+	if t&triggerTypeRow != 0 {
+		return "ROW"
+	}
+	return "STATEMENT"
+}
+
+func triggerEvents(t int) (events []string) {
+	for _, e := range []struct {
+		bit  int
+		name string
+	}{
+		{triggerTypeInsert, "INSERT"},
+		{triggerTypeUpdate, "UPDATE"},
+		{triggerTypeDelete, "DELETE"},
+		{triggerTypeTruncate, "TRUNCATE"},
+	} {
+		if t&e.bit != 0 {
+			events = append(events, e.name)
+		}
+	}
+	return events
+}
+
+func parseTriggerArgs(args []byte) []string {
+	args = bytes.TrimRight(args, "\x00")
+	if len(args) == 0 {
+		return nil
+	}
+	parts := bytes.Split(args, []byte{0})
+	out := make([]string, len(parts))
+	for i := range parts {
+		out[i] = string(parts[i])
+	}
+	return out
 }
 
 // Underlying returns the underlying type of the array.
@@ -1776,6 +1917,34 @@ WHERE
 	AND d.objid IS NULL
 ORDER BY
 	n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
+`
+	triggersQuery = `
+SELECT
+	n.nspname AS table_schema,
+	c.relname AS table_name,
+	t.tgname AS trigger_name,
+	t.tgtype AS trigger_type,
+	t.tgenabled AS trigger_enabled,
+	fn.nspname AS function_schema,
+	p.proname AS function_name,
+	pg_get_function_identity_arguments(p.oid) AS function_arguments,
+	t.tgargs AS trigger_arguments,
+	pg_get_expr(t.tgqual, t.tgrelid) AS trigger_when,
+	pg_get_triggerdef(t.oid, false) AS trigger_definition,
+	pg_catalog.obj_description(t.oid, 'pg_trigger') AS comment
+FROM
+	pg_catalog.pg_trigger AS t
+	JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+	JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+	JOIN pg_catalog.pg_namespace AS fn ON fn.oid = p.pronamespace
+	LEFT JOIN pg_depend AS d ON d.classid = 'pg_catalog.pg_trigger'::regclass::oid AND d.objid = t.oid AND d.deptype = 'e'
+WHERE
+	NOT t.tgisinternal
+	AND n.nspname IN (%s)
+	AND d.objid IS NULL
+ORDER BY
+	n.nspname, c.relname, t.tgname
 `
 	// Query to list enum values.
 	enumsQuery = `

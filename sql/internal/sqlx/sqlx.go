@@ -751,6 +751,20 @@ func dependsOn(c1, c2 schema.Change, _ SortOptions) bool {
 			return c1.V.Name == c2.V.Name && SameSchema(c1.V.Schema, c2.V.Schema)
 		}
 		return depOfAdd(c1.V.Deps, c2)
+	case *schema.AddTrigger:
+		switch c2 := c2.(type) {
+		case *schema.AddTable:
+			return SameTable(c1.T.Table, c2.T)
+		case *schema.ModifyTable:
+			return SameTable(c1.T.Table, c2.T)
+		case *schema.DropTrigger:
+			return c1.T.Name == c2.T.Name && SameTable(c1.T.Table, c2.T.Table)
+		case *schema.AddObject:
+			return c1.T.Func != nil && c1.T.Func == c2.O
+		case *schema.ModifyObject:
+			return c1.T.Func != nil && c1.T.Func == c2.To
+		}
+		return depOfAdd(c1.T.Deps, c2)
 	case *schema.DropTable:
 		// If it is a drop of a table, the change must occur
 		// after all resources that rely on it will be dropped.
@@ -782,6 +796,8 @@ func dependsOn(c1, c2 schema.Change, _ SortOptions) bool {
 				t, ok := o.(*schema.Table)
 				return ok && SameTable(c1.T, t)
 			})
+		case *schema.DropTrigger:
+			return SameTable(c1.T, c2.T.Table)
 		}
 		return depOfDrop(c1.T, c2)
 	case *schema.DropView:
@@ -793,6 +809,8 @@ func dependsOn(c1, c2 schema.Change, _ SortOptions) bool {
 			})
 		}
 		return depOfDrop(c1.V, c2)
+	case *schema.ModifyTrigger:
+		return dependsOn(&schema.AddTrigger{T: c1.To}, c2, SortOptions{})
 	case *schema.ModifyTable:
 		switch c2 := c2.(type) {
 		case *schema.AddTable:
@@ -844,6 +862,9 @@ func dependsOn(c1, c2 schema.Change, _ SortOptions) bool {
 		}
 		return depOfAdd(c1.T.Deps, c2)
 	case *schema.DropObject:
+		if tr, ok := c2.(*schema.DropTrigger); ok {
+			return tr.T.Func != nil && c1.O == tr.T.Func
+		}
 		t, ok := c1.O.(schema.Type)
 		if !ok {
 			return false

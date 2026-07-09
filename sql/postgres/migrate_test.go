@@ -1938,6 +1938,40 @@ func TestPlanFunctions(t *testing.T) {
 	require.Equal(t, `CREATE FUNCTION "public"."old" (text) RETURNS text LANGUAGE "sql" VOLATILE AS 'SELECT $1'`, changes.Changes[3].Reverse)
 }
 
+func TestPlanTriggers(t *testing.T) {
+	s := schema.New("public")
+	users := schema.NewTable("users").SetSchema(s)
+	fn := &Function{Name: "touch_user", Schema: s}
+	add := &schema.Trigger{
+		Name:       "touch",
+		Table:      users,
+		ActionTime: "BEFORE",
+		Events:     []string{"UPDATE"},
+		ForEach:    "ROW",
+		When:       "OLD.updated_at IS DISTINCT FROM NEW.updated_at",
+		Func:       fn,
+		Args:       []string{"updated_at"},
+		Attrs:      []schema.Attr{&schema.Comment{Text: "touch timestamp"}},
+	}
+	from := &schema.Trigger{Name: "audit", Table: users, ActionTime: "AFTER", Events: []string{"INSERT"}, ForEach: "ROW", Func: fn}
+	to := &schema.Trigger{Name: "audit", Table: users, ActionTime: "AFTER", Events: []string{"INSERT", "UPDATE"}, ForEach: "ROW", Func: fn}
+	drop := &schema.Trigger{Name: "old", Table: users, ActionTime: "AFTER", Events: []string{"DELETE"}, ForEach: "ROW", Func: fn}
+	changes, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddTrigger{T: add},
+		&schema.ModifyTrigger{From: from, To: to},
+		&schema.DropTrigger{T: drop},
+	})
+	require.NoError(t, err)
+	require.Len(t, changes.Changes, 5)
+	require.Equal(t, `CREATE TRIGGER "touch" BEFORE UPDATE ON "public"."users" FOR EACH ROW WHEN (OLD.updated_at IS DISTINCT FROM NEW.updated_at) EXECUTE FUNCTION "public"."touch_user" ('updated_at')`, changes.Changes[0].Cmd)
+	require.Equal(t, `DROP TRIGGER "touch" ON "public"."users"`, changes.Changes[0].Reverse)
+	require.Equal(t, `COMMENT ON TRIGGER "touch" ON "public"."users" IS 'touch timestamp'`, changes.Changes[1].Cmd)
+	require.Equal(t, `DROP TRIGGER "audit" ON "public"."users"`, changes.Changes[2].Cmd)
+	require.Equal(t, `CREATE TRIGGER "audit" AFTER INSERT OR UPDATE ON "public"."users" FOR EACH ROW EXECUTE FUNCTION "public"."touch_user" ()`, changes.Changes[3].Cmd)
+	require.Equal(t, `DROP TRIGGER "old" ON "public"."users"`, changes.Changes[4].Cmd)
+	require.Equal(t, `CREATE TRIGGER "old" AFTER DELETE ON "public"."users" FOR EACH ROW EXECUTE FUNCTION "public"."touch_user" ()`, changes.Changes[4].Reverse)
+}
+
 func TestIndentedPlan(t *testing.T) {
 	tests := []struct {
 		T   *schema.Table

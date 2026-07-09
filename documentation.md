@@ -808,6 +808,122 @@ function "add_one" {
 
 The `args` field is intentionally raw Postgres function identity syntax. This keeps the first implementation small and accurate for `CREATE FUNCTION` and `DROP FUNCTION`.
 
+## Trigger Support
+
+Triggers are modeled as table-owned schema elements and top-level HCL resources.
+
+The core model is:
+
+```go
+type Trigger struct {
+    Name       string
+    Table      *Table
+    Def        string
+    ActionTime string
+    Events     []string
+    ForEach    string
+    When       string
+    Func       Object
+    Args       []string
+    Attrs      []Attr
+    Deps       []Object
+}
+```
+
+`Table.Triggers` is the source of truth. The top-level HCL block only exists to keep trigger definitions readable and to let the trigger reference both its table and function.
+
+### Trigger Inspection
+
+Postgres trigger inspection is wired through `schema.InspectTriggers`.
+
+The query reads:
+
+- `pg_trigger`
+- `pg_class`
+- `pg_namespace`
+- `pg_proc`
+
+It skips internal triggers with `NOT t.tgisinternal` and skips extension-owned triggers through `pg_depend`.
+
+Inspection captures:
+
+- trigger name
+- parent table
+- `tgtype` decoded into timing, events, and row/statement scope
+- trigger function
+- `TG_ARGV` arguments from `tgargs`
+- optional `WHEN` clause
+- full trigger definition from `pg_get_triggerdef(t.oid, false)`
+- trigger comment
+- non-default trigger enabled mode
+
+### Trigger Diffing
+
+Trigger diffing happens inside table diffing because trigger identity is table-local.
+
+Behavior:
+
+- trigger exists only in desired table: `schema.AddTrigger`
+- trigger exists only in current table: `schema.DropTrigger`
+- trigger exists in both but definition or metadata changed: `schema.ModifyTrigger`
+
+Rename inference is not implemented. A renamed trigger is treated as drop plus add unless a caller explicitly uses `schema.RenameTrigger`.
+
+### Trigger Migration Planning
+
+Postgres does not support `CREATE OR REPLACE TRIGGER`.
+
+Trigger modification is planned as:
+
+```sql
+DROP TRIGGER "touch" ON "public"."users";
+CREATE TRIGGER "touch" BEFORE UPDATE ON "public"."users" FOR EACH ROW EXECUTE FUNCTION "public"."touch_user" ();
+```
+
+Create order is dependency-aware:
+
+1. table
+2. function
+3. trigger
+
+Drop order is reversed where needed:
+
+1. trigger
+2. function/table
+
+### Trigger HCL Shape
+
+```hcl
+schema "public" {}
+
+table "users" {
+  schema = schema.public
+  column "id" {
+    type = int
+  }
+}
+
+function "touch_user" {
+  schema   = schema.public
+  returns  = "trigger"
+  language = "plpgsql"
+  as       = "BEGIN RETURN NEW; END"
+}
+
+trigger "touch" {
+  on      = table.users
+  timing  = "before"
+  events  = ["update"]
+  each    = "row"
+  execute = function.touch_user
+  args    = ["updated_at"]
+  when    = "OLD.updated_at IS DISTINCT FROM NEW.updated_at"
+  comment = "touch timestamp"
+}
+```
+
+The field is named `each` instead of `for_each` because `for_each` is reserved by `schemahcl`.
+
 ## Current Limitations and Follow-Ups
 
 ### Materialized Views
@@ -854,18 +970,15 @@ Current behavior for renamed views is drop plus add.
 
 Rename inference would need heuristics such as matching identical definitions across removed and added views. That is intentionally not included yet because incorrect rename detection can be worse than a conservative drop/add plan.
 
-### Functions and Triggers
+### Trigger Follow-Ups
 
-Functions and triggers are still separate work.
+The first trigger implementation covers ordinary table/view triggers with timing, events, row/statement scope, function execution, arguments, `WHEN`, comments, inspection, diffing, migration planning, and HCL.
 
-A likely implementation path:
+Still not modeled:
 
-1. Add or confirm schema model types.
-2. Add inspect queries.
-3. Add SQLSpec structs.
-4. Add specutil conversion support.
-5. Add diff changes.
-6. Add Postgres migration planning.
-7. Add tests at each layer.
-
-Do not assume the view implementation automatically covers functions or triggers. They need their own SQL semantics and dependency handling.
+- constraint triggers
+- deferrable and initially deferred trigger options
+- transition tables
+- `UPDATE OF column` trigger columns
+- trigger enable/disable migration planning for replica/always/disabled modes
+- ownership and privileges

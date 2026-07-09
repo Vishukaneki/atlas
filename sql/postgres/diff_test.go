@@ -679,6 +679,29 @@ func TestDiff_ViewDiff(t *testing.T) {
 	}, changes)
 }
 
+func TestDiff_TriggerDiff(t *testing.T) {
+	fn := &Function{Name: "touch_user", Schema: schema.New("public")}
+	fromUsers := schema.NewTable("users").AddTriggers(
+		&schema.Trigger{Name: "touch", ActionTime: "BEFORE", Events: []string{"UPDATE"}, ForEach: "ROW", Func: fn},
+		&schema.Trigger{Name: "old", ActionTime: "AFTER", Events: []string{"INSERT"}, ForEach: "ROW", Func: fn},
+	)
+	toUsers := schema.NewTable("users").AddTriggers(
+		&schema.Trigger{Name: "touch", ActionTime: "AFTER", Events: []string{"UPDATE"}, ForEach: "ROW", Func: fn},
+		&schema.Trigger{Name: "new", ActionTime: "BEFORE", Events: []string{"INSERT"}, ForEach: "ROW", Func: fn},
+	)
+	from := schema.New("public").AddTables(fromUsers)
+	to := schema.New("public").AddTables(toUsers)
+	changes, err := DefaultDiff.SchemaDiff(from, to)
+	require.NoError(t, err)
+	require.EqualValues(t, []schema.Change{
+		&schema.ModifyTable{T: toUsers, Changes: []schema.Change{
+			&schema.ModifyTrigger{From: fromUsers.Triggers[0], To: toUsers.Triggers[0]},
+			&schema.DropTrigger{T: fromUsers.Triggers[1]},
+			&schema.AddTrigger{T: toUsers.Triggers[1]},
+		}},
+	}, changes)
+}
+
 func TestDiff_AnnotateChanges(t *testing.T) {
 	var cfg struct {
 		schemahcl.DefaultExtension

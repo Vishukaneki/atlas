@@ -44,9 +44,25 @@ type (
 		Indexes     []*Index
 		PrimaryKey  *Index
 		ForeignKeys []*ForeignKey
+		Triggers    []*Trigger
 		Attrs       []Attr   // Attrs, constraints and options.
 		Deps        []Object // Objects this table depends on.
 		Refs        []Object // Objects that depends on this table.
+	}
+
+	// A Trigger represents a trigger definition.
+	Trigger struct {
+		Name       string
+		Table      *Table
+		Def        string
+		ActionTime string
+		Events     []string
+		ForEach    string
+		When       string
+		Func       Object
+		Args       []string
+		Attrs      []Attr
+		Deps       []Object
 	}
 
 	// A View represents a view definition.
@@ -241,6 +257,16 @@ func (t *Table) ForeignKey(symbol string) (*ForeignKey, bool) {
 	for _, f := range t.ForeignKeys {
 		if f.Symbol == symbol {
 			return f, true
+		}
+	}
+	return nil, false
+}
+
+// Trigger returns the first trigger that matched the given name.
+func (t *Table) Trigger(name string) (*Trigger, bool) {
+	for _, tr := range t.Triggers {
+		if tr.Name == name {
+			return tr, true
 		}
 	}
 	return nil, false
@@ -598,6 +624,7 @@ func (p *Pos) String() string {
 // objects.
 func (*Table) obj()    {}
 func (*View) obj()     {}
+func (*Trigger) obj()  {}
 func (*EnumType) obj() {}
 
 // constraints are objects.

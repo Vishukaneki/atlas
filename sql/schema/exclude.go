@@ -190,6 +190,11 @@ func excludeT(t *Table, pattern string) (err error) {
 			return true, nil
 		})
 	}
+	if p, exclude := excludeType(typeR, pattern); exclude {
+		t.Triggers, err = filter(t.Triggers, func(tr *Trigger) (bool, error) {
+			return filepath.Match(p, tr.Name)
+		})
+	}
 	return
 }
 
@@ -242,6 +247,7 @@ const (
 	typeI = "index"
 	typeF = "fk"
 	typeK = "check"
+	typeR = "trigger"
 )
 
 var reType = regexp.MustCompile(`\[type=([a-z|_]+)+\]$`)

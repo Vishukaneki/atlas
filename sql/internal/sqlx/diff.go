@@ -306,6 +306,23 @@ func (d *Diff) tableDiff(from, to *schema.Table, opts *schema.DiffOptions) ([]sc
 			changes = opts.AddOrSkip(changes, &schema.AddForeignKey{F: fk1})
 		}
 	}
+	// Drop or modify triggers.
+	for _, tr1 := range from.Triggers {
+		tr2, ok := to.Trigger(tr1.Name)
+		if !ok {
+			changes = opts.AddOrSkip(changes, &schema.DropTrigger{T: tr1})
+			continue
+		}
+		if change := triggerChange(tr1, tr2); change != nil {
+			changes = opts.AddOrSkip(changes, change)
+		}
+	}
+	// Add triggers.
+	for _, tr1 := range to.Triggers {
+		if _, ok := from.Trigger(tr1.Name); !ok {
+			changes = opts.AddOrSkip(changes, &schema.AddTrigger{T: tr1})
+		}
+	}
 	return changes, nil
 }
 
@@ -321,7 +338,11 @@ func (d *Diff) mayAnnotate(changes []schema.Change, opts *schema.DiffOptions) (_
 
 // addTableChange returns the changeset for creating the table.
 func addTableChange(t *schema.Table) []schema.Change {
-	return []schema.Change{&schema.AddTable{T: t}}
+	changes := []schema.Change{&schema.AddTable{T: t}}
+	for _, tr := range t.Triggers {
+		changes = append(changes, &schema.AddTrigger{T: tr})
+	}
+	return changes
 }
 
 // addViewChange returns the changeset for creating the view.
@@ -333,6 +354,21 @@ func addViewChange(v *schema.View) []schema.Change {
 func viewChange(from, to *schema.View) schema.Change {
 	if BodyDefChanged(from.Def, to.Def) || !reflect.DeepEqual(from.Attrs, to.Attrs) {
 		return &schema.ModifyView{From: from, To: to}
+	}
+	return nil
+}
+
+// triggerChange returns a trigger modification if its definition changed.
+func triggerChange(from, to *schema.Trigger) schema.Change {
+	if (from.Def != "" && to.Def != "" && BodyDefChanged(from.Def, to.Def)) ||
+		from.ActionTime != to.ActionTime ||
+		from.ForEach != to.ForEach ||
+		from.When != to.When ||
+		!reflect.DeepEqual(from.Events, to.Events) ||
+		!reflect.DeepEqual(from.Args, to.Args) ||
+		!reflect.DeepEqual(from.Func, to.Func) ||
+		!reflect.DeepEqual(from.Attrs, to.Attrs) {
+		return &schema.ModifyTrigger{From: from, To: to}
 	}
 	return nil
 }

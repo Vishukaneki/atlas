@@ -26,6 +26,7 @@ type (
 		Tables        []*sqlspec.Table    `spec:"table"`
 		Views         []*sqlspec.View     `spec:"view"`
 		Functions     []*function         `spec:"function"`
+		Triggers      []*trigger          `spec:"trigger"`
 		Enums         []*enum             `spec:"enum"`
 		Domains       []*domain           `spec:"domain"`
 		Composites    []*composite        `spec:"composite"`
@@ -108,6 +109,19 @@ type (
 		schemahcl.DefaultExtension
 	}
 
+	// trigger holds the specification for a Postgres trigger.
+	trigger struct {
+		Name    string         `spec:",name"`
+		On      *schemahcl.Ref `spec:"on"`
+		Timing  string         `spec:"timing"`
+		Events  []string       `spec:"events"`
+		Each    string         `spec:"each"`
+		Execute *schemahcl.Ref `spec:"execute"`
+		Args    []string       `spec:"args,omitempty"`
+		When    string         `spec:"when,omitempty"`
+		schemahcl.DefaultExtension
+	}
+
 	// aggregate holds the specification for an aggregation function.
 	aggregate struct {
 		Name      string         `spec:",name"`
@@ -143,6 +157,7 @@ func (d *doc) merge(d1 *doc) {
 	d.Tables = append(d.Tables, d1.Tables...)
 	d.Views = append(d.Views, d1.Views...)
 	d.Functions = append(d.Functions, d1.Functions...)
+	d.Triggers = append(d.Triggers, d1.Triggers...)
 	d.Domains = append(d.Domains, d1.Domains...)
 	d.Composites = append(d.Composites, d1.Composites...)
 	d.Schemas = append(d.Schemas, d1.Schemas...)
@@ -224,6 +239,7 @@ func (f *function) SchemaRef() *schemahcl.Ref { return f.Schema }
 func init() {
 	schemahcl.Register("enum", &enum{})
 	schemahcl.Register("function", &function{})
+	schemahcl.Register("trigger", &trigger{})
 	schemahcl.Register("domain", &domain{})
 	schemahcl.Register("policy", &policy{})
 	schemahcl.Register("composite", &composite{})
@@ -262,6 +278,9 @@ func (c *Codec) EvalOptions(p *hclparse.Parser, v any, opts *schemahcl.EvalOptio
 		if err := convertFunctions(d.Functions, v); err != nil {
 			return err
 		}
+		if err := convertTriggers(d.Triggers, v); err != nil {
+			return err
+		}
 		if err := convertSequences(d.Tables, d.Sequences, v); err != nil {
 			return err
 		}
@@ -296,6 +315,9 @@ func (c *Codec) EvalOptions(p *hclparse.Parser, v any, opts *schemahcl.EvalOptio
 			return err
 		}
 		if err := convertFunctions(d.Functions, r); err != nil {
+			return err
+		}
+		if err := convertTriggers(d.Triggers, r); err != nil {
 			return err
 		}
 		if err := convertSequences(d.Tables, d.Sequences, r); err != nil {
@@ -751,6 +773,7 @@ func schemaSpec(s *schema.Schema) (*doc, error) {
 		Tables:     spec.Tables,
 		Views:      spec.Views,
 		Functions:  make([]*function, 0, len(s.Objects)),
+		Triggers:   make([]*trigger, 0),
 		Schemas:    []*sqlspec.Schema{spec.Schema},
 		Enums:      make([]*enum, 0, len(s.Objects)),
 		Domains:    make([]*domain, 0, len(s.Objects)),
@@ -758,6 +781,11 @@ func schemaSpec(s *schema.Schema) (*doc, error) {
 	}
 	if err := objectSpec(d, spec, s); err != nil {
 		return nil, err
+	}
+	for _, t := range s.Tables {
+		for _, tr := range t.Triggers {
+			d.Triggers = append(d.Triggers, triggerSpec(tr))
+		}
 	}
 	return d, nil
 }
@@ -883,6 +911,124 @@ func functionSpec(f *Function) *function {
 		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
 	}
 	return spec
+}
+
+func convertTriggers(specs []*trigger, r *schema.Realm) error {
+	for _, spec := range specs {
+		t, err := tableByRef(r, spec.On)
+		if err != nil {
+			return fmt.Errorf("trigger %q: %w", spec.Name, err)
+		}
+		f, err := functionByRef(r, spec.Execute)
+		if err != nil {
+			return fmt.Errorf("trigger %q: %w", spec.Name, err)
+		}
+		tr := &schema.Trigger{
+			Name:       spec.Name,
+			Table:      t,
+			ActionTime: strings.ToUpper(spec.Timing),
+			Events:     upperAll(spec.Events),
+			ForEach:    strings.ToUpper(spec.Each),
+			When:       spec.When,
+			Func:       f,
+			Args:       spec.Args,
+			Deps:       []schema.Object{f},
+		}
+		if attr, ok := spec.Attr("comment"); ok {
+			c, err := attr.String()
+			if err != nil {
+				return err
+			}
+			tr.Attrs = append(tr.Attrs, &schema.Comment{Text: c})
+		}
+		t.AddTriggers(tr)
+	}
+	return nil
+}
+
+func triggerSpec(t *schema.Trigger) *trigger {
+	spec := &trigger{
+		Name:   t.Name,
+		On:     specutil.TableSpecRef(t.Table),
+		Timing: strings.ToLower(t.ActionTime),
+		Events: lowerAll(t.Events),
+		Each:   strings.ToLower(t.ForEach),
+		Args:   t.Args,
+		When:   t.When,
+	}
+	if f, ok := t.Func.(*Function); ok {
+		spec.Execute = specutil.ObjectRef(f.Schema, f)
+	}
+	if c := (schema.Comment{}); sqlx.Has(t.Attrs, &c) {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
+	}
+	return spec
+}
+
+func tableByRef(r *schema.Realm, ref *schemahcl.Ref) (*schema.Table, error) {
+	q, n, err := specutil.TableName(ref)
+	if err != nil {
+		return nil, err
+	}
+	var matches []*schema.Table
+	for _, s := range r.Schemas {
+		if q != "" && s.Name != q {
+			continue
+		}
+		if t, ok := s.Table(n); ok {
+			matches = append(matches, t)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return nil, fmt.Errorf("referenced table %q not found", n)
+	default:
+		return nil, fmt.Errorf("multiple tables found for %q", n)
+	}
+}
+
+func functionByRef(r *schema.Realm, ref *schemahcl.Ref) (*Function, error) {
+	q, n, err := specutil.RefName(ref, "function")
+	if err != nil {
+		return nil, err
+	}
+	var matches []*Function
+	for _, s := range r.Schemas {
+		if q != "" && s.Name != q {
+			continue
+		}
+		for _, o := range s.Objects {
+			if f, ok := o.(*Function); ok && f.Name == n {
+				matches = append(matches, f)
+			}
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return nil, fmt.Errorf("referenced function %q not found", n)
+	default:
+		return nil, fmt.Errorf("multiple functions found for %q", n)
+	}
+}
+
+func upperAll(v []string) []string {
+	r := make([]string, len(v))
+	for i := range v {
+		r[i] = strings.ToUpper(v[i])
+	}
+	return r
+}
+
+func lowerAll(v []string) []string {
+	r := make([]string, len(v))
+	for i := range v {
+		r[i] = strings.ToLower(v[i])
+	}
+	return r
 }
 
 func functionBodyValue(body string) cty.Value {

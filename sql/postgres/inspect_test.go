@@ -26,6 +26,7 @@ var (
 	queryViews       = sqltest.Escape(fmt.Sprintf(viewsQuery, "$1"))
 	queryViewColumns = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2, $3"))
 	queryFunctions   = sqltest.Escape(fmt.Sprintf(functionsQuery, "$1"))
+	queryTriggers    = sqltest.Escape(fmt.Sprintf(triggersQuery, "$1"))
 	queryChecks      = sqltest.Escape(fmt.Sprintf(checksQuery, "$2"))
 	queryColumns     = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2"))
 	queryCRDBColumns = sqltest.Escape(fmt.Sprintf(crdbColumnsQuery, "$2"))
@@ -629,6 +630,41 @@ func TestDriver_InspectFuncs(t *testing.T) {
 		}))
 		return r.Schemas[0]
 	}(), s)
+}
+
+func TestDriver_InspectTriggers(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	mk := mock{m}
+	mk.version("130000")
+	drv, err := Open(db)
+	require.NoError(t, err)
+	s := schema.New("public")
+	users := schema.NewTable("users")
+	fn := &Function{Name: "touch_user", Schema: s, Args: ""}
+	r := schema.NewRealm(s.AddTables(users).AddObjects(fn))
+	m.ExpectQuery(queryTriggers).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ table_schema | table_name | trigger_name | trigger_type | trigger_enabled | function_schema | function_name | function_arguments | trigger_arguments | trigger_when                                   | trigger_definition                                                                                                                       | comment
+--------------+------------+--------------+--------------+-----------------+-----------------+---------------+--------------------+-------------------+------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------+----------------
+ public       | users      | touch        |           19 | O               | public          | touch_user    |                    | updated_at        | OLD.updated_at IS DISTINCT FROM NEW.updated_at | CREATE TRIGGER touch BEFORE UPDATE ON public.users FOR EACH ROW WHEN ((old.updated_at IS DISTINCT FROM new.updated_at)) EXECUTE FUNCTION touch_user('updated_at') | touch timestamp
+`))
+	require.NoError(t, (&inspect{conn: drv.(*Driver).conn}).triggers(context.Background(), r))
+	require.Len(t, users.Triggers, 1)
+	require.EqualValues(t, &schema.Trigger{
+		Name:       "touch",
+		Table:      users,
+		Def:        "CREATE TRIGGER touch BEFORE UPDATE ON public.users FOR EACH ROW WHEN ((old.updated_at IS DISTINCT FROM new.updated_at)) EXECUTE FUNCTION touch_user('updated_at')",
+		ActionTime: "BEFORE",
+		Events:     []string{"UPDATE"},
+		ForEach:    "ROW",
+		When:       "OLD.updated_at IS DISTINCT FROM NEW.updated_at",
+		Func:       fn,
+		Args:       []string{"updated_at"},
+		Attrs:      []schema.Attr{&schema.Comment{Text: "touch timestamp"}},
+		Deps:       []schema.Object{fn},
+	}, users.Triggers[0])
 }
 
 func TestDriver_Realm(t *testing.T) {

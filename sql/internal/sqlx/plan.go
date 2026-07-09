@@ -316,8 +316,9 @@ func CheckChangesScope(opts migrate.PlanOptions, changes []schema.Change) error 
 	names := make(map[string]struct{})
 	for _, c := range changes {
 		var (
-			t *schema.Table
-			v *schema.View
+			t  *schema.Table
+			v  *schema.View
+			tr *schema.Trigger
 		)
 		switch c := c.(type) {
 		case *schema.ModifySchema:
@@ -346,8 +347,17 @@ func CheckChangesScope(opts migrate.PlanOptions, changes []schema.Change) error 
 			v = c.To
 		case *schema.DropView:
 			v = c.V
+		case *schema.AddTrigger:
+			tr = c.T
+		case *schema.ModifyTrigger:
+			tr = c.To
+		case *schema.DropTrigger:
+			tr = c.T
 		default:
 			continue
+		}
+		if tr != nil {
+			t = tr.Table
 		}
 		if v != nil {
 			if v.Schema != nil && v.Schema.Name != "" {
@@ -355,7 +365,10 @@ func CheckChangesScope(opts migrate.PlanOptions, changes []schema.Change) error 
 			}
 			continue
 		}
-		if t.Schema != nil && t.Schema.Name != "" {
+		if t == nil {
+			continue
+		}
+		if t != nil && t.Schema != nil && t.Schema.Name != "" {
 			names[t.Schema.Name] = struct{}{}
 		}
 		for _, c := range t.Columns {
@@ -409,7 +422,7 @@ func SortChanges(changes []schema.Change, opts *SortOptions) []schema.Change {
 	var drop, other []schema.Change
 	for _, c := range changes {
 		switch c.(type) {
-		case *schema.DropSchema, *schema.DropTable, *schema.DropObject:
+		case *schema.DropSchema, *schema.DropTable, *schema.DropView, *schema.DropTrigger, *schema.DropObject:
 			drop = append(drop, c)
 		default:
 			other = append(other, c)
@@ -515,6 +528,11 @@ func depOfDrop(o schema.Object, c schema.Change) bool {
 		deps = c.T.Deps
 	case *schema.DropView:
 		deps = c.V.Deps
+	case *schema.DropTrigger:
+		deps = append(c.T.Deps, c.T.Table)
+		if c.T.Func != nil {
+			deps = append(deps, c.T.Func)
+		}
 	}
 	return slices.Contains(deps, o)
 }
@@ -537,6 +555,11 @@ func depOfAdd(refs []schema.Object, c schema.Change) bool {
 		return slices.ContainsFunc(refs, func(o schema.Object) bool {
 			v, ok := o.(*schema.View)
 			return ok && c.V.Name == v.Name && SameSchema(c.V.Schema, v.Schema)
+		})
+	case *schema.AddTrigger:
+		return slices.ContainsFunc(refs, func(o schema.Object) bool {
+			tr, ok := o.(*schema.Trigger)
+			return ok && c.T.Name == tr.Name && SameTable(c.T.Table, tr.Table)
 		})
 	case *schema.AddObject:
 		o = c.O

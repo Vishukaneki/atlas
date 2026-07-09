@@ -67,7 +67,7 @@ func (d *DevDriver) NormalizeRealm(ctx context.Context, r *schema.Realm) (nr *sc
 			},
 		})
 		for _, t := range s.Tables {
-			changes = append(changes, addTableChange(t)...)
+			changes = append(changes, &schema.AddTable{T: t})
 			// If the table was loaded with its position,
 			// record the position of its children.
 			if tk, ok := name2pos.put(t.Attrs, k, keyT, t.Name); ok {
@@ -80,6 +80,11 @@ func (d *DevDriver) NormalizeRealm(ctx context.Context, r *schema.Realm) (nr *sc
 		for _, o := range s.Objects {
 			name2pos.putObject(o, k)
 			changes = append(changes, &schema.AddObject{O: o})
+		}
+		for _, t := range s.Tables {
+			for _, tr := range t.Triggers {
+				changes = append(changes, &schema.AddTrigger{T: tr})
+			}
 		}
 	}
 	if err := d.Driver.ApplyChanges(ctx, changes); err != nil {
@@ -136,7 +141,7 @@ func (d *DevDriver) NormalizeSchema(ctx context.Context, s *schema.Schema) (*sch
 				e.Schema = s
 			}
 		}
-		changes = append(changes, addTableChange(t)...)
+		changes = append(changes, &schema.AddTable{T: t})
 		if tk, ok := name2pos.put(t.Attrs, k, keyT, t.Name); ok {
 			name2pos.putTable(t, tk)
 		}
@@ -153,6 +158,11 @@ func (d *DevDriver) NormalizeSchema(ctx context.Context, s *schema.Schema) (*sch
 		}
 		name2pos.putObject(o, k)
 		changes = append(changes, &schema.AddObject{O: o})
+	}
+	for _, t := range s.Tables {
+		for _, tr := range t.Triggers {
+			changes = append(changes, &schema.AddTrigger{T: tr})
+		}
 	}
 	if err := d.Driver.ApplyChanges(ctx, changes, func(opts *migrate.PlanOptions) {
 		noQualifier := ""
@@ -184,6 +194,7 @@ const (
 	keyP = "pk"
 	keyF = "fk"
 	keyK = "check"
+	keyR = "trigger"
 )
 
 type key2pos map[string]*schema.Pos
@@ -200,6 +211,9 @@ func (k key2pos) putTable(t *schema.Table, tk string) {
 	}
 	for _, ck := range t.Checks() {
 		k.put(ck.Attrs, tk, keyK, ck.Name)
+	}
+	for _, tr := range t.Triggers {
+		k.put(tr.Attrs, tk, keyR, tr.Name)
 	}
 	if t.PrimaryKey != nil {
 		k.put(t.PrimaryKey.Attrs, tk, keyP, t.PrimaryKey.Name)

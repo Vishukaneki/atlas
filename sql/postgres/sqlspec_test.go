@@ -389,6 +389,73 @@ schema "public" {
 `, string(buf))
 }
 
+func TestUnmarshalSpec_Trigger(t *testing.T) {
+	var (
+		s schema.Schema
+		f = `
+schema "public" {}
+table "users" {
+  schema = schema.public
+  column "id" {
+    type = int
+  }
+}
+function "touch_user" {
+  schema   = schema.public
+  returns  = "trigger"
+  language = "plpgsql"
+  as       = "BEGIN RETURN NEW; END"
+}
+trigger "touch" {
+  on       = table.users
+  timing   = "before"
+  events   = ["update"]
+  each     = "row"
+  execute  = function.touch_user
+  args     = ["updated_at"]
+  when     = "OLD.updated_at IS DISTINCT FROM NEW.updated_at"
+  comment  = "touch timestamp"
+}
+`
+	)
+	require.NoError(t, EvalHCLBytes([]byte(f), &s, nil))
+	require.Len(t, s.Tables, 1)
+	require.Len(t, s.Tables[0].Triggers, 1)
+	tr := s.Tables[0].Triggers[0]
+	require.Equal(t, "touch", tr.Name)
+	require.Equal(t, "BEFORE", tr.ActionTime)
+	require.Equal(t, []string{"UPDATE"}, tr.Events)
+	require.Equal(t, "ROW", tr.ForEach)
+	require.Equal(t, []string{"updated_at"}, tr.Args)
+	require.Equal(t, "OLD.updated_at IS DISTINCT FROM NEW.updated_at", tr.When)
+	require.Same(t, s.Objects[0], tr.Func)
+	require.Len(t, tr.Attrs, 1)
+	require.Equal(t, "touch timestamp", tr.Attrs[0].(*schema.Comment).Text)
+}
+
+func TestMarshalSpec_Trigger(t *testing.T) {
+	s := schema.New("public")
+	fn := &Function{Name: "touch_user", Schema: s, Returns: "trigger", Lang: "plpgsql", Body: "BEGIN RETURN NEW; END"}
+	users := schema.NewTable("users").AddColumns(schema.NewIntColumn("id", "int"))
+	s.AddObjects(fn).AddTables(users)
+	users.AddTriggers(&schema.Trigger{
+		Name:       "touch",
+		ActionTime: "BEFORE",
+		Events:     []string{"UPDATE"},
+		ForEach:    "ROW",
+		Func:       fn,
+		Args:       []string{"updated_at"},
+		When:       "OLD.updated_at IS DISTINCT FROM NEW.updated_at",
+		Attrs:      []schema.Attr{&schema.Comment{Text: "touch timestamp"}},
+	})
+	buf, err := MarshalHCL(s)
+	require.NoError(t, err)
+	require.Contains(t, string(buf), `trigger "touch" {`)
+	require.Contains(t, string(buf), `on      = table.users`)
+	require.Contains(t, string(buf), `execute = function.touch_user`)
+	require.Contains(t, string(buf), `args    = ["updated_at"]`)
+}
+
 func TestUnmarshalSpec_Function(t *testing.T) {
 	var (
 		s schema.Schema
