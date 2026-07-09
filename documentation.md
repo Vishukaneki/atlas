@@ -1,8 +1,8 @@
 # Postgres Driver Support Documentation
 
-This document explains the production-grade view, function, sequence, and trigger support added to the Postgres driver path. It focuses on how these objects move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
+This document explains the production-grade view, function, sequence, trigger, and domain support added to the Postgres driver path. It focuses on how these objects move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
 
-The current implemented scope is ordinary Postgres views, ordinary Postgres functions, standalone Postgres sequences, and ordinary table/view triggers. Extensions, procedures, domains beyond the existing type support, and ownership/permission handling are separate follow-up areas.
+The current implemented scope is ordinary Postgres views, ordinary Postgres functions, standalone Postgres sequences, ordinary table/view triggers, and standalone Postgres domains. Extensions, procedures, and ownership/permission handling are separate follow-up areas.
 
 ## Scope
 
@@ -41,6 +41,12 @@ Implemented:
   - diff through `AddObject`, `DropObject`, and `ModifyObject`
   - migration planning through `CREATE SEQUENCE`, `ALTER SEQUENCE`, and `DROP SEQUENCE`
   - SQLSpec/HCL `sequence` blocks
+- Standalone Postgres domain objects:
+  - inspection through `InspectTypes`
+  - diff through `AddObject`, `DropObject`, and `ModifyObject`
+  - migration planning through `CREATE DOMAIN`, `ALTER DOMAIN`, and `DROP DOMAIN`
+  - default, nullability, check constraints, comments, and HCL `domain` blocks
+  - dependency ordering before tables/functions that use the domain
 - Table-owned trigger support:
   - inspection through `InspectTriggers`
   - diff through `AddTrigger`, `DropTrigger`, and `ModifyTrigger`
@@ -56,6 +62,7 @@ Not implemented in this pass:
 - Function ownership, grants, privileges, support functions, leakproof, and transforms.
 - Extensions as first-class `schema.Object` structs.
 - Sequence ownership and privileges.
+- Domain ownership, privileges, `OWNED BY`, and base-type alteration.
 
 ## Data Model
 
@@ -978,6 +985,134 @@ sequence "order_seq" {
 
 The `type` field is intentionally a string for sequences. Postgres only accepts sequence data types such as `smallint`, `integer`, and `bigint`; conversion still parses this string into a Postgres `schema.Type` internally.
 
+## Domain Support
+
+Domains are modeled as Postgres-specific schema objects using the existing `DomainType` model.
+
+The core model is:
+
+```go
+type DomainType struct {
+    Type    schema.Type
+    T       string
+    Schema  *schema.Schema
+    Null    bool
+    Default schema.Expr
+    Checks  []*schema.Check
+    Attrs   []schema.Attr
+    Deps    []schema.Object
+}
+```
+
+### Domain Inspection
+
+Domain inspection is wired through `schema.InspectTypes`.
+
+The query reads:
+
+- `pg_type` for domain identity, base type, nullability, and default
+- `pg_namespace` for schema ownership
+- `pg_constraint` for domain check constraints
+- `pg_depend` to skip extension-owned domains
+- `obj_description` for comments
+
+Inspection captures:
+
+- domain name and schema
+- base type from `format_type(t.typbasetype, t.typtypmod)`
+- `NOT NULL` as `Null: false`
+- default expression from `pg_get_expr(t.typdefaultbin, 0)`
+- check constraints from `pg_constraint`
+- comments
+- dependencies on object-backed base types such as enums/domains/composites
+
+### Domain Diff Flow
+
+Domains are diffed as schema objects.
+
+Behavior:
+
+- domain exists only in desired state: `schema.AddObject`
+- domain exists only in current state: `schema.DropObject`
+- domain exists in both but default, nullability, checks, comments, or base type changed: `schema.ModifyObject`
+
+Base-type changes are detected, but migration planning rejects them instead of silently dropping and recreating the domain. That is intentional because an existing domain can be used by table columns and functions.
+
+### Domain Migration Flow
+
+Create:
+
+```sql
+CREATE DOMAIN "public"."email" AS text DEFAULT 'unknown' NOT NULL CONSTRAINT "email_check" CHECK (VALUE LIKE '%@%')
+```
+
+Modify default:
+
+```sql
+ALTER DOMAIN "public"."email" SET DEFAULT 'unknown'
+ALTER DOMAIN "public"."email" DROP DEFAULT
+```
+
+Modify nullability:
+
+```sql
+ALTER DOMAIN "public"."email" SET NOT NULL
+ALTER DOMAIN "public"."email" DROP NOT NULL
+```
+
+Modify checks:
+
+```sql
+ALTER DOMAIN "public"."email" ADD CONSTRAINT "email_check" CHECK (VALUE LIKE '%@%')
+ALTER DOMAIN "public"."email" DROP CONSTRAINT "email_check"
+```
+
+Drop:
+
+```sql
+DROP DOMAIN "public"."email"
+```
+
+Comments:
+
+```sql
+COMMENT ON DOMAIN "public"."email" IS 'email domain'
+```
+
+### Domain HCL Shape
+
+```hcl
+schema "public" {}
+
+domain "email" {
+  schema  = schema.public
+  type    = text
+  null    = false
+  default = "'unknown'"
+  comment = "email domain"
+
+  check "email_check" {
+    expr = "VALUE LIKE '%@%'"
+  }
+}
+```
+
+`domain.type` is registered with the Postgres type registry, so ordinary type expressions such as `text`, `integer`, and `varchar(255)` can be used directly.
+
+If `null` is omitted in HCL, the domain follows the Postgres default and remains nullable.
+
+### Domain Dependency Ordering
+
+Domains participate in object dependency ordering.
+
+Create order:
+
+1. domain
+2. table column using the domain
+3. function that declares the domain as a dependency
+
+Drop order is reversed where dependencies require it.
+
 ## Trigger Support
 
 Triggers are modeled as table-owned schema elements and top-level HCL resources.
@@ -1161,6 +1296,17 @@ Still not modeled:
 - `OWNED BY` relationships as managed standalone sequence metadata
 - sequence ownership and privileges
 - current sequence values as migration state
+- rename inference
+
+### Domain Follow-Ups
+
+Standalone domain support covers ordinary domain DDL, comments, inspection, diffing, migration planning, HCL, and dependency ordering with tables/functions.
+
+Still not modeled:
+
+- domain ownership and privileges
+- `OWNED BY`
+- unsafe automatic base-type rewrites
 - rename inference
 
 ### Trigger Follow-Ups

@@ -1975,6 +1975,98 @@ func TestPlanSequences(t *testing.T) {
 	require.Equal(t, `CREATE SEQUENCE "public"."old_seq"`, changes.Changes[3].Reverse)
 }
 
+func TestPlanDomains(t *testing.T) {
+	s := schema.New("public")
+	add := &DomainType{
+		T:       "email",
+		Schema:  s,
+		Type:    &schema.StringType{T: "text"},
+		Null:    false,
+		Default: &schema.RawExpr{X: "'unknown'"},
+		Checks:  []*schema.Check{{Name: "email_check", Expr: "VALUE LIKE '%@%'"}},
+		Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}},
+	}
+	from := &DomainType{
+		T:      "positive",
+		Schema: s,
+		Type:   &schema.IntegerType{T: "integer"},
+		Null:   true,
+		Checks: []*schema.Check{{Name: "positive_check", Expr: "VALUE > 0"}},
+	}
+	to := &DomainType{
+		T:       "positive",
+		Schema:  s,
+		Type:    &schema.IntegerType{T: "integer"},
+		Null:    false,
+		Default: &schema.RawExpr{X: "1"},
+		Checks:  []*schema.Check{{Name: "positive_check", Expr: "VALUE >= 0"}, {Name: "small_check", Expr: "VALUE < 100"}},
+		Attrs:   []schema.Attr{&schema.Comment{Text: "positive ints"}},
+	}
+	changes, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddObject{O: add},
+		&schema.ModifyObject{From: from, To: to},
+		&schema.DropObject{O: &DomainType{T: "old_domain", Schema: s, Type: &schema.StringType{T: "text"}, Null: true}},
+	})
+	require.NoError(t, err)
+	require.Len(t, changes.Changes, 9)
+	require.Equal(t, `CREATE DOMAIN "public"."email" AS text DEFAULT 'unknown' NOT NULL CONSTRAINT "email_check" CHECK (VALUE LIKE '%@%')`, changes.Changes[0].Cmd)
+	require.Equal(t, `DROP DOMAIN "public"."email"`, changes.Changes[0].Reverse)
+	require.Equal(t, `COMMENT ON DOMAIN "public"."email" IS 'email domain'`, changes.Changes[1].Cmd)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" SET DEFAULT 1`, changes.Changes[2].Cmd)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" DROP DEFAULT`, changes.Changes[2].Reverse)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" SET NOT NULL`, changes.Changes[3].Cmd)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" DROP NOT NULL`, changes.Changes[3].Reverse)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" DROP CONSTRAINT "positive_check"`, changes.Changes[4].Cmd)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" ADD CONSTRAINT "positive_check" CHECK (VALUE > 0)`, changes.Changes[4].Reverse)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" ADD CONSTRAINT "positive_check" CHECK (VALUE >= 0)`, changes.Changes[5].Cmd)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" DROP CONSTRAINT "positive_check"`, changes.Changes[5].Reverse)
+	require.Equal(t, `ALTER DOMAIN "public"."positive" ADD CONSTRAINT "small_check" CHECK (VALUE < 100)`, changes.Changes[6].Cmd)
+	require.Equal(t, `COMMENT ON DOMAIN "public"."positive" IS 'positive ints'`, changes.Changes[7].Cmd)
+	require.Equal(t, `DROP DOMAIN "public"."old_domain"`, changes.Changes[8].Cmd)
+	require.Equal(t, `CREATE DOMAIN "public"."old_domain" AS text`, changes.Changes[8].Reverse)
+}
+
+func TestPlanDomainDependencies(t *testing.T) {
+	s := schema.New("public")
+	d := &DomainType{T: "email", Schema: s, Type: &schema.StringType{T: "text"}, Null: true}
+	tbl := schema.NewTable("users").SetSchema(s).AddColumns(&schema.Column{
+		Name: "email",
+		Type: &schema.ColumnType{Type: d, Null: true},
+	})
+	fn := &Function{
+		Name:       "normalize_email",
+		Schema:     s,
+		Args:       "email",
+		Returns:    "email",
+		Lang:       "sql",
+		Body:       "SELECT $1",
+		Volatility: "IMMUTABLE",
+		Deps:       []schema.Object{d},
+	}
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddTable{T: tbl},
+		&schema.AddObject{O: fn},
+		&schema.AddObject{O: d},
+	})
+	require.NoError(t, err)
+	domain, table, function := -1, -1, -1
+	for i, c := range plan.Changes {
+		switch c.Cmd {
+		case `CREATE DOMAIN "public"."email" AS text`:
+			domain = i
+		case `CREATE TABLE "public"."users" ("email" "public"."email" NULL)`:
+			table = i
+		case `CREATE FUNCTION "public"."normalize_email" (email) RETURNS email LANGUAGE "sql" IMMUTABLE AS 'SELECT $1'`:
+			function = i
+		}
+	}
+	require.NotEqual(t, -1, domain)
+	require.NotEqual(t, -1, table)
+	require.NotEqual(t, -1, function)
+	require.Less(t, domain, table)
+	require.Less(t, domain, function)
+}
+
 func TestPlanTriggers(t *testing.T) {
 	s := schema.New("public")
 	users := schema.NewTable("users").SetSchema(s)

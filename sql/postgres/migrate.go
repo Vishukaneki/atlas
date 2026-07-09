@@ -1049,6 +1049,16 @@ func (s *state) sequenceComment(src schema.Change, seq *Sequence, to, from strin
 	}
 }
 
+func (s *state) domainComment(src schema.Change, d *DomainType, to, from string) *migrate.Change {
+	b := s.Build("COMMENT ON DOMAIN").P(s.domainIdent(d)).P("IS")
+	return &migrate.Change{
+		Cmd:     b.Clone().P(quote(to)).String(),
+		Source:  src,
+		Comment: fmt.Sprintf("set comment to domain: %q", d.T),
+		Reverse: b.Clone().P(quote(from)).String(),
+	}
+}
+
 func (s *state) dropIndexes(src schema.Change, t *schema.Table, drops ...*schema.DropIndex) error {
 	adds := make([]*schema.AddIndex, len(drops))
 	for i, d := range drops {
@@ -1590,6 +1600,147 @@ func (s *state) alterSequenceCmd(from, to *Sequence) (string, error) {
 		return "", nil
 	}
 	return b.String(), nil
+}
+
+func (s *state) createDropDomain(d *DomainType) (string, string, error) {
+	create, err := s.createDomain(d)
+	if err != nil {
+		return "", "", err
+	}
+	return create, s.Build("DROP DOMAIN").P(s.domainIdent(d)).String(), nil
+}
+
+func (s *state) createDomain(d *DomainType) (string, error) {
+	t, err := s.formatType(d.Type)
+	if err != nil {
+		return "", err
+	}
+	b := s.Build("CREATE DOMAIN").P(s.domainIdent(d)).P("AS", t)
+	if d.Default != nil {
+		b.P("DEFAULT", exprString(d.Default))
+	}
+	if !d.Null {
+		b.P("NOT NULL")
+	}
+	for _, c := range d.Checks {
+		check(b, c)
+	}
+	return b.String(), nil
+}
+
+func (s *state) alterDomain(src schema.Change, from, to *DomainType) error {
+	if domainTypeName(from) != domainTypeName(to) {
+		return fmt.Errorf("altering domain base type for %q is not supported", to.T)
+	}
+	name := s.domainIdent(to)
+	if exprString(from.Default) != exprString(to.Default) {
+		b := s.Build("ALTER DOMAIN").P(name)
+		r := s.Build("ALTER DOMAIN").P(name)
+		if to.Default == nil {
+			b.P("DROP DEFAULT")
+		} else {
+			b.P("SET DEFAULT", exprString(to.Default))
+		}
+		if from.Default == nil {
+			r.P("DROP DEFAULT")
+		} else {
+			r.P("SET DEFAULT", exprString(from.Default))
+		}
+		s.append(&migrate.Change{
+			Source:  src,
+			Cmd:     b.String(),
+			Reverse: r.String(),
+			Comment: fmt.Sprintf("modify domain %q default", to.T),
+		})
+	}
+	if from.Null != to.Null {
+		b := s.Build("ALTER DOMAIN").P(name)
+		r := s.Build("ALTER DOMAIN").P(name)
+		if to.Null {
+			b.P("DROP NOT NULL")
+			r.P("SET NOT NULL")
+		} else {
+			b.P("SET NOT NULL")
+			r.P("DROP NOT NULL")
+		}
+		s.append(&migrate.Change{
+			Source:  src,
+			Cmd:     b.String(),
+			Reverse: r.String(),
+			Comment: fmt.Sprintf("modify domain %q nullability", to.T),
+		})
+	}
+	if err := s.alterDomainChecks(src, from, to); err != nil {
+		return err
+	}
+	if change := sqlx.CommentDiff(from.Attrs, to.Attrs); change != nil {
+		cfrom, cto, err := commentChange(change)
+		if err != nil {
+			return err
+		}
+		s.append(s.domainComment(src, to, cto, cfrom))
+	}
+	return nil
+}
+
+func (s *state) alterDomainChecks(src schema.Change, from, to *DomainType) error {
+	fromChecks := make(map[string]*schema.Check)
+	toChecks := make(map[string]*schema.Check)
+	for _, c := range from.Checks {
+		fromChecks[domainCheckKey(c)] = c
+	}
+	for _, c := range to.Checks {
+		toChecks[domainCheckKey(c)] = c
+	}
+	for _, old := range from.Checks {
+		if new, ok := toChecks[domainCheckKey(old)]; !ok || !checksEqual([]*schema.Check{old}, []*schema.Check{new}) {
+			cmd, err := s.dropDomainCheck(to, old)
+			if err != nil {
+				return err
+			}
+			s.append(&migrate.Change{
+				Source:  src,
+				Cmd:     cmd,
+				Reverse: s.addDomainCheck(to, old),
+				Comment: fmt.Sprintf("drop check %q from domain %q", old.Name, to.T),
+			})
+		}
+	}
+	for _, new := range to.Checks {
+		if old, ok := fromChecks[domainCheckKey(new)]; !ok || !checksEqual([]*schema.Check{old}, []*schema.Check{new}) {
+			reverse, err := s.dropDomainCheck(to, new)
+			if err != nil {
+				return err
+			}
+			s.append(&migrate.Change{
+				Source:  src,
+				Cmd:     s.addDomainCheck(to, new),
+				Reverse: reverse,
+				Comment: fmt.Sprintf("add check %q to domain %q", new.Name, to.T),
+			})
+		}
+	}
+	return nil
+}
+
+func (s *state) addDomainCheck(d *DomainType, c *schema.Check) string {
+	b := s.Build("ALTER DOMAIN").P(s.domainIdent(d)).P("ADD")
+	check(b, c)
+	return b.String()
+}
+
+func (s *state) dropDomainCheck(d *DomainType, c *schema.Check) (string, error) {
+	if c.Name == "" {
+		return "", fmt.Errorf("dropping unnamed check on domain %q is not supported", d.T)
+	}
+	return s.Build("ALTER DOMAIN").P(s.domainIdent(d)).P("DROP CONSTRAINT").Ident(c.Name).String(), nil
+}
+
+func domainCheckKey(c *schema.Check) string {
+	if c.Name != "" {
+		return c.Name
+	}
+	return c.Expr
 }
 
 func (s *state) createDropTrigger(t *schema.Trigger) (string, string) {

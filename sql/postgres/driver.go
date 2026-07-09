@@ -22,6 +22,8 @@ import (
 	"ariga.io/atlas/sql/schema"
 	"ariga.io/atlas/sql/sqlclient"
 	"ariga.io/atlas/sql/sqlspec"
+
+	"github.com/zclconf/go-cty/cty"
 )
 
 type (
@@ -660,6 +662,20 @@ func (s *state) addObject(add *schema.AddObject) error {
 		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
 			s.append(s.sequenceComment(add, o, c.Text, ""))
 		}
+	case *DomainType:
+		create, drop, err := s.createDropDomain(o)
+		if err != nil {
+			return err
+		}
+		s.append(&migrate.Change{
+			Source:  add,
+			Cmd:     create,
+			Reverse: drop,
+			Comment: fmt.Sprintf("create domain %q", o.T),
+		})
+		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
+			s.append(s.domainComment(add, o, c.Text, ""))
+		}
 	default:
 		// unsupported object type.
 	}
@@ -694,6 +710,17 @@ func (s *state) dropObject(drop *schema.DropObject) error {
 			Cmd:     dropS,
 			Reverse: create,
 			Comment: fmt.Sprintf("drop sequence %q", o.Name),
+		})
+	case *DomainType:
+		create, dropD, err := s.createDropDomain(o)
+		if err != nil {
+			return err
+		}
+		s.append(&migrate.Change{
+			Source:  drop,
+			Cmd:     dropD,
+			Reverse: create,
+			Comment: fmt.Sprintf("drop domain %q", o.T),
 		})
 	default:
 		// unsupported object type.
@@ -751,6 +778,13 @@ func (s *state) modifyObject(modify *schema.ModifyObject) error {
 		}
 		return nil
 	}
+	if from, ok := modify.From.(*DomainType); ok {
+		to, ok := modify.To.(*DomainType)
+		if !ok {
+			return fmt.Errorf("altering objects (%T) to (%T) is not supported", modify.From, modify.To)
+		}
+		return s.alterDomain(modify, from, to)
+	}
 	return nil // unimplemented.
 }
 
@@ -803,6 +837,18 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 			if s2 := o2.(*Sequence); sequenceChanged(o1, s2) {
 				changes = append(changes, &schema.ModifyObject{From: o1, To: s2})
 			}
+		case *DomainType:
+			o2, ok := to.Object(func(o schema.Object) bool {
+				d2, ok := o.(*DomainType)
+				return ok && sameDomain(o1, d2)
+			})
+			if !ok {
+				changes = append(changes, &schema.DropObject{O: o1})
+				continue
+			}
+			if d2 := o2.(*DomainType); domainChanged(o1, d2) {
+				changes = append(changes, &schema.ModifyObject{From: o1, To: d2})
+			}
 		default:
 			continue // Unsupported object type.
 		}
@@ -831,6 +877,13 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 			}); !ok {
 				changes = append(changes, &schema.AddObject{O: o1})
 			}
+		case *DomainType:
+			if _, ok := from.Object(func(o schema.Object) bool {
+				d2, ok := o.(*DomainType)
+				return ok && sameDomain(o1, d2)
+			}); !ok {
+				changes = append(changes, &schema.AddObject{O: o1})
+			}
 		default:
 			continue // Unsupported object type.
 		}
@@ -844,6 +897,10 @@ func sameFunction(f1, f2 *Function) bool {
 
 func sameSequence(s1, s2 *Sequence) bool {
 	return s1.Name == s2.Name
+}
+
+func sameDomain(d1, d2 *DomainType) bool {
+	return d1.T == d2.T
 }
 
 func functionChanged(f1, f2 *Function) bool {
@@ -869,6 +926,50 @@ func sequenceChanged(s1, s2 *Sequence) bool {
 		sequenceCache(s1) != sequenceCache(s2) ||
 		s1.Cycle != s2.Cycle ||
 		!reflect.DeepEqual(s1.Attrs, s2.Attrs)
+}
+
+func domainChanged(d1, d2 *DomainType) bool {
+	return domainTypeName(d1) != domainTypeName(d2) ||
+		d1.Null != d2.Null ||
+		exprString(d1.Default) != exprString(d2.Default) ||
+		!checksEqual(d1.Checks, d2.Checks) ||
+		!reflect.DeepEqual(d1.Attrs, d2.Attrs)
+}
+
+func domainTypeName(d *DomainType) string {
+	if d == nil || d.Type == nil {
+		return ""
+	}
+	t, err := FormatType(d.Type)
+	if err != nil {
+		return ""
+	}
+	return t
+}
+
+func exprString(x schema.Expr) string {
+	switch x := x.(type) {
+	case nil:
+		return ""
+	case *schema.Literal:
+		return quote(x.V)
+	case *schema.RawExpr:
+		return x.X
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func checksEqual(a, b []*schema.Check) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || a[i].Expr != b[i].Expr || !reflect.DeepEqual(a[i].Attrs, b[i].Attrs) {
+			return false
+		}
+	}
+	return true
 }
 
 func sequenceTypeName(s *Sequence) string {
@@ -939,11 +1040,58 @@ func sequenceTypeBounds(s *Sequence) (int64, int64) {
 	}
 }
 
-func convertDomains(_ []*sqlspec.Table, domains []*domain, _ *schema.Realm) error {
-	if len(domains) > 0 {
-		return fmt.Errorf("postgres: domains are not supported by this version. Use: https://atlasgo.io/getting-started")
+func convertDomains(domains []*domain, r *schema.Realm) (map[string]*DomainType, error) {
+	byName := make(map[string]*DomainType)
+	for _, spec := range domains {
+		if byName[spec.Name] != nil {
+			return nil, fmt.Errorf("duplicate domain %q", spec.Name)
+		}
+		ns, err := specutil.SchemaName(spec.Schema)
+		if err != nil {
+			return nil, fmt.Errorf("extract schema name from domain reference: %w", err)
+		}
+		s, ok := r.Schema(ns)
+		if !ok {
+			return nil, fmt.Errorf("schema %q defined on domain %q was not found in realm", ns, spec.Name)
+		}
+		if spec.Type == nil {
+			return nil, fmt.Errorf("domain %q missing type", spec.Name)
+		}
+		typ, err := TypeRegistry.Type(spec.Type, nil)
+		if err != nil {
+			return nil, err
+		}
+		d := &DomainType{T: spec.Name, Schema: s, Type: typ, Null: true}
+		if spec.Null != nil {
+			d.Null = *spec.Null
+		}
+		if spec.Default != cty.NilVal && !spec.Default.IsNull() {
+			if spec.Default.Type() != cty.String {
+				return nil, fmt.Errorf("domain %q default must be a string expression", spec.Name)
+			}
+			d.Default = &schema.RawExpr{X: spec.Default.AsString()}
+		}
+		for _, c := range spec.Checks {
+			ck, err := specutil.Check(c)
+			if err != nil {
+				return nil, err
+			}
+			d.Checks = append(d.Checks, ck)
+		}
+		if dep, ok := typ.(schema.Object); ok {
+			d.Deps = appendDep(d.Deps, dep)
+		}
+		if attr, ok := spec.Attr("comment"); ok {
+			c, err := attr.String()
+			if err != nil {
+				return nil, err
+			}
+			d.Attrs = append(d.Attrs, &schema.Comment{Text: c})
+		}
+		s.AddObjects(d)
+		byName[spec.Name] = d
 	}
-	return nil
+	return byName, nil
 }
 
 func convertAggregate(d *doc, _ *schema.Realm) error {
@@ -1052,6 +1200,12 @@ func objectSpec(d *doc, spec *specutil.SchemaSpec, s *schema.Schema) error {
 				return err
 			}
 			d.Sequences = append(d.Sequences, seq)
+		} else if dom, ok := o.(*DomainType); ok {
+			spec, err := domainSpec(dom)
+			if err != nil {
+				return err
+			}
+			d.Domains = append(d.Domains, spec)
 		}
 	}
 	return nil
@@ -1060,12 +1214,12 @@ func objectSpec(d *doc, spec *specutil.SchemaSpec, s *schema.Schema) error {
 // convertEnums converts possibly referenced column types (like enums) to
 // an actual schema.Type and sets it on the correct schema.Column.
 func convertTypes(d *doc, r *schema.Realm) error {
-	if len(d.Enums) == 0 {
+	if len(d.Enums) == 0 && len(d.Domains) == 0 {
 		return nil
 	}
-	byName := make(map[string]*schema.EnumType)
+	enums := make(map[string]*schema.EnumType)
 	for _, e := range d.Enums {
-		if byName[e.Name] != nil {
+		if enums[e.Name] != nil {
 			return fmt.Errorf("duplicate enum %q", e.Name)
 		}
 		ns, err := specutil.SchemaName(e.Schema)
@@ -1078,28 +1232,46 @@ func convertTypes(d *doc, r *schema.Realm) error {
 		}
 		e1 := &schema.EnumType{T: e.Name, Schema: es, Values: e.Values}
 		es.AddObjects(e1)
-		byName[e.Name] = e1
+		enums[e.Name] = e1
+	}
+	domains, err := convertDomains(d.Domains, r)
+	if err != nil {
+		return err
 	}
 	for _, t := range d.Tables {
 		for _, c := range t.Columns {
-			var enum *schema.EnumType
+			var typ schema.Type
 			switch {
 			case c.Type.IsRefTo("enum"):
 				n, err := enumName(c.Type)
 				if err != nil {
 					return err
 				}
-				e, ok := byName[n]
+				e, ok := enums[n]
 				if !ok {
 					return fmt.Errorf("enum %q was not found in realm", n)
 				}
-				enum = e
+				typ = e
+			case c.Type.IsRefTo("domain"):
+				n, err := domainName(c.Type)
+				if err != nil {
+					return err
+				}
+				d, ok := domains[n]
+				if !ok {
+					return fmt.Errorf("domain %q was not found in realm", n)
+				}
+				typ = d
 			default:
 				if n, ok := arrayType(c.Type.T); ok {
-					enum = byName[n]
+					if e := enums[n]; e != nil {
+						typ = e
+					} else {
+						typ = domains[n]
+					}
 				}
 			}
-			if enum == nil {
+			if typ == nil {
 				continue
 			}
 			schemaT, err := specutil.SchemaName(t.Schema)
@@ -1120,9 +1292,9 @@ func convertTypes(d *doc, r *schema.Realm) error {
 			}
 			switch t := cc.Type.Type.(type) {
 			case *ArrayType:
-				t.Type = enum
+				t.Type = typ
 			default:
-				cc.Type.Type = enum
+				cc.Type.Type = typ
 			}
 		}
 	}

@@ -22,6 +22,7 @@ import (
 var (
 	queryFKs          = sqltest.Escape(fmt.Sprintf(fksQuery, "$2"))
 	queryEnums        = sqltest.Escape(fmt.Sprintf(enumsQuery, "$1"))
+	queryDomains      = sqltest.Escape(fmt.Sprintf(domainsQuery, "$1"))
 	queryTables       = sqltest.Escape(fmt.Sprintf(tablesQuery, "$1"))
 	queryViews        = sqltest.Escape(fmt.Sprintf(viewsQuery, "$1"))
 	queryViewDeps     = sqltest.Escape(fmt.Sprintf(viewDepsQuery, "$1"))
@@ -55,6 +56,7 @@ func TestDriver_InspectTable(t *testing.T) {
  public      |   16774 |  state  | off
  public      |   16775 |  status | unknown
 `))
+				m.noDomains()
 				m.tableExists("public", "users", true)
 				m.ExpectQuery(queryColumns).
 					WithArgs("public", "users").
@@ -171,6 +173,7 @@ func TestDriver_InspectTable(t *testing.T) {
 			name: "table indexes",
 			before: func(m mock) {
 				m.noEnums()
+				m.noDomains()
 				m.tableExists("public", "users", true)
 				m.ExpectQuery(queryColumns).
 					WithArgs("public", "users").
@@ -246,6 +249,7 @@ users           | tsx             | gist        | ts          | f        | f    
 			name: "fks",
 			before: func(m mock) {
 				m.noEnums()
+				m.noDomains()
 				m.tableExists("public", "users", true)
 				m.ExpectQuery(queryColumns).
 					WithArgs("public", "users").
@@ -294,6 +298,7 @@ self_reference  | users      | uid         | public       | users               
 			name: "check",
 			before: func(m mock) {
 				m.noEnums()
+				m.noDomains()
 				m.tableExists("public", "users", true)
 				m.ExpectQuery(queryColumns).
 					WithArgs("public", "users").
@@ -382,6 +387,7 @@ func TestDriver_InspectPartitionedTable(t *testing.T) {
  public      | nil
 `))
 	mk.noEnums()
+	mk.noDomains()
 	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(tablesQuery, "$1"))).
 		WithArgs("public").
 		WillReturnRows(sqltest.Rows(`
@@ -640,6 +646,47 @@ func TestDriver_InspectFuncs(t *testing.T) {
 			Parallel:   "SAFE",
 			Set:        []FunctionSet{{Name: "search_path", Value: "public"}},
 			Attrs:      []schema.Attr{&schema.Comment{Text: "adds one"}},
+		}))
+		return r.Schemas[0]
+	}(), s)
+}
+
+func TestDriver_InspectDomains(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	mk := mock{m}
+	mk.version("130000")
+	drv, err := Open(db)
+	require.NoError(t, err)
+	mk.ExpectQuery(sqltest.Escape(fmt.Sprintf(schemasQueryArgs, "= $1"))).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ schema_name | comment
+-------------+---------
+ public      | nil
+`))
+	mk.noEnums()
+	m.ExpectQuery(queryDomains).
+		WithArgs("public").
+		WillReturnRows(sqltest.Rows(`
+ schema_name | domain_name | base_type | not_null | default_expr | comment      | check_name  | check_expr
+-------------+-------------+-----------+----------+--------------+--------------+-------------+-------------------
+ public      | email       | text      | true     | 'unknown'    | email domain | email_check | (VALUE ~~ '%@%'::text)
+`))
+	s, err := drv.InspectSchema(context.Background(), "public", &schema.InspectOptions{
+		Mode: schema.InspectSchemas | schema.InspectTypes,
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, func() *schema.Schema {
+		s := schema.New("public")
+		r := schema.NewRealm(s.AddObjects(&DomainType{
+			T:       "email",
+			Schema:  s,
+			Type:    &schema.StringType{T: "text"},
+			Null:    false,
+			Default: &schema.RawExpr{X: "'unknown'"},
+			Checks:  []*schema.Check{{Name: "email_check", Expr: "(VALUE ~~ '%@%'::text)"}},
+			Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}},
 		}))
 		return r.Schemas[0]
 	}(), s)
@@ -904,6 +951,8 @@ func TestInspectMode_InspectRealm(t *testing.T) {
 	drv, err := Open(db)
 	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(enumsQuery, "$1, $2"))).
 		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "enum_name", "comment", "enum_type", "enum_value"}))
+	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(domainsQuery, "$1, $2"))).
+		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "domain_name", "base_type", "not_null", "default_expr", "comment", "check_name", "check_expr"}))
 	realm, err := drv.InspectRealm(context.Background(), &schema.InspectRealmOption{Mode: schema.InspectSchemas})
 	require.NoError(t, err)
 	require.EqualValues(t, func() *schema.Realm {
@@ -977,4 +1026,9 @@ func (m mock) noChecks() {
 func (m mock) noEnums() {
 	m.ExpectQuery(queryEnums).
 		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "enum_name", "comment", "enum_type", "enum_value"}))
+}
+
+func (m mock) noDomains() {
+	m.ExpectQuery(queryDomains).
+		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "domain_name", "base_type", "not_null", "default_expr", "comment", "check_name", "check_expr"}))
 }

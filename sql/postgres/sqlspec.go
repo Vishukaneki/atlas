@@ -53,7 +53,7 @@ type (
 		Qualifier string           `spec:",qualifier"`
 		Schema    *schemahcl.Ref   `spec:"schema"`
 		Type      *schemahcl.Type  `spec:"type"`
-		Null      bool             `spec:"null"`
+		Null      *bool            `spec:"null"`
 		Default   cty.Value        `spec:"default"`
 		Checks    []*sqlspec.Check `spec:"check"`
 		schemahcl.DefaultExtension
@@ -405,6 +405,7 @@ var (
 	codec = &Codec{
 		State: schemahcl.New(append(specOptions,
 			schemahcl.WithTypes("table.column.type", TypeRegistry.Specs()),
+			schemahcl.WithTypes("domain.type", TypeRegistry.Specs()),
 			schemahcl.WithScopedEnums("table.index.type", IndexTypeBTree, IndexTypeBRIN, IndexTypeHash, IndexTypeGIN, IndexTypeGiST, "GiST", IndexTypeSPGiST, "SPGiST"),
 			schemahcl.WithScopedEnums("table.partition.type", PartitionTypeRange, PartitionTypeList, PartitionTypeHash),
 			schemahcl.WithScopedEnums("table.column.identity.generated", GeneratedTypeAlways, GeneratedTypeByDefault),
@@ -774,6 +775,15 @@ func enumName(ref *schemahcl.Type) (string, error) {
 	return s[1], nil
 }
 
+// domainName extracts the name of the referenced Domain from the reference string.
+func domainName(ref *schemahcl.Type) (string, error) {
+	s := strings.Split(ref.T, "$domain.")
+	if len(s) != 2 {
+		return "", fmt.Errorf("postgres: failed to extract domain name from %q", ref.T)
+	}
+	return s[1], nil
+}
+
 // schemaSpec converts from a concrete Postgres schema to Atlas specification.
 func schemaSpec(s *schema.Schema) (*doc, error) {
 	spec, err := specutil.FromSchema(s, specFuncs)
@@ -978,6 +988,32 @@ func sequenceSpec(s *Sequence) (*sqlspec.Sequence, error) {
 		spec.Cycle = true
 	}
 	if c := (schema.Comment{}); sqlx.Has(s.Attrs, &c) {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
+	}
+	return spec, nil
+}
+
+func domainSpec(d *DomainType) (*domain, error) {
+	ts, err := columnTypeSpec(d.Type)
+	if err != nil {
+		return nil, err
+	}
+	spec := &domain{
+		Name:   d.T,
+		Type:   ts.Type,
+		Null:   sqlx.P(d.Null),
+		Checks: make([]*sqlspec.Check, 0, len(d.Checks)),
+	}
+	if d.Schema != nil {
+		spec.Schema = specutil.SchemaRef(d.Schema.Name)
+	}
+	if d.Default != nil {
+		spec.Default = cty.StringVal(exprString(d.Default))
+	}
+	for _, c := range d.Checks {
+		spec.Checks = append(spec.Checks, specutil.FromCheck(c))
+	}
+	if c := (schema.Comment{}); sqlx.Has(d.Attrs, &c) {
 		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
 	}
 	return spec, nil

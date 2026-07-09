@@ -680,6 +680,26 @@ func TestDiff_Sequences(t *testing.T) {
 	}, changes)
 }
 
+func TestDiff_Domains(t *testing.T) {
+	from := schema.New("public").AddObjects(
+		&DomainType{T: "dropped", Type: &schema.StringType{T: "text"}, Null: true},
+		&DomainType{T: "modified", Type: &schema.StringType{T: "text"}, Null: true, Checks: []*schema.Check{{Name: "positive", Expr: "VALUE > 0"}}},
+		&DomainType{T: "unchanged", Type: &schema.StringType{T: "text"}, Null: true},
+	)
+	to := schema.New("public").AddObjects(
+		&DomainType{T: "modified", Type: &schema.StringType{T: "text"}, Null: false, Default: &schema.RawExpr{X: "'unknown'"}, Checks: []*schema.Check{{Name: "positive", Expr: "VALUE >= 0"}}},
+		&DomainType{T: "unchanged", Type: &schema.StringType{T: "text"}, Null: true},
+		&DomainType{T: "added", Type: &schema.StringType{T: "text"}, Null: true},
+	)
+	changes, err := DefaultDiff.SchemaDiff(from, to)
+	require.NoError(t, err)
+	require.EqualValues(t, []schema.Change{
+		&schema.DropObject{O: from.Objects[0]},
+		&schema.ModifyObject{From: from.Objects[1], To: to.Objects[0]},
+		&schema.AddObject{O: to.Objects[2]},
+	}, changes)
+}
+
 func TestDiff_ViewDiff(t *testing.T) {
 	from := schema.New("public").AddViews(
 		schema.NewView("active_users", "SELECT id FROM users WHERE active"),

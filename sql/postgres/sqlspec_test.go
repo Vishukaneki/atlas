@@ -603,6 +603,66 @@ schema "public" {
 `, string(buf))
 }
 
+func TestUnmarshalSpec_Domain(t *testing.T) {
+	var s schema.Schema
+	f := `
+schema "public" {}
+domain "email" {
+  schema  = schema.public
+  type    = text
+  null    = false
+  default = "'unknown'"
+  comment = "email domain"
+  check "email_check" {
+    expr = "VALUE LIKE '%@%'"
+  }
+}
+domain "tag" {
+  schema = schema.public
+  type   = text
+}
+`
+	require.NoError(t, EvalHCLBytes([]byte(f), &s, nil))
+	require.Len(t, s.Objects, 2)
+	d := s.Objects[0].(*DomainType)
+	require.Equal(t, "email", d.T)
+	require.EqualValues(t, &schema.StringType{T: "text"}, d.Type)
+	require.False(t, d.Null)
+	require.EqualValues(t, &schema.RawExpr{X: "'unknown'"}, d.Default)
+	require.EqualValues(t, []*schema.Check{{Name: "email_check", Expr: "VALUE LIKE '%@%'"}}, d.Checks)
+	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "email domain"}}, d.Attrs)
+	require.True(t, s.Objects[1].(*DomainType).Null)
+}
+
+func TestMarshalSpec_Domain(t *testing.T) {
+	s := schema.New("public")
+	s.AddObjects(&DomainType{
+		T:       "email",
+		Schema:  s,
+		Type:    &schema.StringType{T: "text"},
+		Null:    false,
+		Default: &schema.RawExpr{X: "'unknown'"},
+		Checks:  []*schema.Check{{Name: "email_check", Expr: "VALUE LIKE '%@%'"}},
+		Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}},
+	})
+
+	buf, err := MarshalHCL(s)
+	require.NoError(t, err)
+	require.Equal(t, `domain "email" {
+  schema  = schema.public
+  type    = text
+  null    = false
+  default = "'unknown'"
+  comment = "email domain"
+  check "email_check" {
+    expr = "VALUE LIKE '%@%'"
+  }
+}
+schema "public" {
+}
+`, string(buf))
+}
+
 func TestUnmarshalSpec_IndexType(t *testing.T) {
 	f := `
 schema "s" {}
