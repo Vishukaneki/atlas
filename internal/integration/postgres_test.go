@@ -42,6 +42,9 @@ var pgTests = map[string]*pgTest{
 	"postgres13":           {port: 5433},
 	"postgres14":           {port: 5434},
 	"postgres15":           {port: 5435},
+	"postgres16":           {port: 5436},
+	"postgres17":           {port: 5437},
+	"postgres18":           {port: 5438},
 }
 
 func pgRun(t *testing.T, fn func(*pgTest)) {
@@ -173,6 +176,179 @@ func TestPostgres_ColumnCheck(t *testing.T) {
 		t.dropTables(usersT.Name)
 		t.migrate(&schema.AddTable{T: usersT})
 		ensureNoChange(t, usersT)
+	})
+}
+
+func TestPostgres_NotValidConstraints(t *testing.T) {
+	pgRun(t, func(t *pgTest) {
+		s := t.realm().Schemas[0]
+		parentID := schema.NewIntColumn("id", "int")
+		parent := schema.NewTable("not_valid_parents").SetSchema(s).AddColumns(parentID)
+		parent.SetPrimaryKey(schema.NewPrimaryKey(parentID))
+		childID := schema.NewIntColumn("parent_id", "int")
+		child := schema.NewTable("not_valid_children").SetSchema(s).AddColumns(childID)
+		t.dropTables(child.Name, parent.Name)
+		t.migrate(&schema.AddTable{T: parent}, &schema.AddTable{T: child})
+		_, err := t.db.Exec("INSERT INTO not_valid_children VALUES (1)")
+		require.NoError(t, err)
+		fk := &schema.ForeignKey{
+			Symbol: "parent_fk", Table: child, Columns: []*schema.Column{childID},
+			RefTable: parent, RefColumns: []*schema.Column{parentID}, Attrs: []schema.Attr{&postgres.NotValid{}},
+		}
+		check := &schema.Check{Name: "positive_parent", Expr: "parent_id > 0", Attrs: []schema.Attr{&postgres.NotValid{}}}
+		child.AddForeignKeys(fk).AddChecks(check)
+		changes := t.diff(t.loadTable(child.Name), child)
+		t.migrate(&schema.ModifyTable{T: child, Changes: changes})
+		invalid := t.loadTable(child.Name)
+		hasNotValid := func(attrs []schema.Attr) bool {
+			for _, attr := range attrs {
+				if _, ok := attr.(*postgres.NotValid); ok {
+					return true
+				}
+			}
+			return false
+		}
+		require.True(t, hasNotValid(invalid.ForeignKeys[0].Attrs))
+		for _, attr := range invalid.Attrs {
+			if c, ok := attr.(*schema.Check); ok && c.Name == check.Name {
+				require.True(t, hasNotValid(c.Attrs))
+			}
+		}
+		_, err = t.db.Exec("INSERT INTO not_valid_parents VALUES (1)")
+		require.NoError(t, err)
+		fk.Attrs = nil
+		check.Attrs = nil
+		changes = t.diff(invalid, child)
+		t.migrate(&schema.ModifyTable{T: child, Changes: changes})
+		ensureNoChange(t, parent, child)
+	})
+}
+
+func TestPostgres_VirtualGeneratedColumn(t *testing.T) {
+	pgRun(t, func(t *pgTest) {
+		if t.version != "postgres18" {
+			t.Skip("virtual generated columns require PostgreSQL 18")
+		}
+		base := schema.NewIntColumn("base", "int")
+		generated := schema.NewIntColumn("doubled", "int").
+			SetGeneratedExpr(&schema.GeneratedExpr{Expr: "base * 2", Type: "VIRTUAL"})
+		table := schema.NewTable("virtual_generated").SetSchema(t.realm().Schemas[0]).AddColumns(base, generated)
+		t.dropTables(table.Name)
+		t.migrate(&schema.AddTable{T: table})
+		ensureNoChange(t, table)
+	})
+}
+
+func TestPostgres_FunctionRoundTrip(t *testing.T) {
+	pgRun(t, func(t *pgTest) {
+		s := schema.New("function_roundtrip")
+		_, err := t.db.Exec("CREATE SCHEMA " + s.Name)
+		require.NoError(t, err)
+		fn := &postgres.Function{
+			Name: "atlas_answer", Schema: s, Returns: "integer",
+			Lang: "sql", Body: "SELECT 42", Volatility: "IMMUTABLE",
+		}
+		t.Cleanup(func() {
+			_, err := t.db.Exec("DROP SCHEMA IF EXISTS " + s.Name + " CASCADE")
+			require.NoError(t, err)
+		})
+		t.migrate(&schema.AddObject{O: fn})
+		r, err := t.drv.(*postgres.Driver).InspectRealm(context.Background(), &schema.InspectRealmOption{
+			Schemas: []string{s.Name},
+			Mode:    schema.InspectSchemas | schema.InspectFuncs,
+		})
+		require.NoError(t, err)
+		actual, ok := r.Schemas[0].Object(func(o schema.Object) bool {
+			f, ok := o.(*postgres.Function)
+			return ok && f.Name == fn.Name && f.Args == fn.Args
+		})
+		require.True(t, ok)
+		f := actual.(*postgres.Function)
+		require.Equal(t, fn.Returns, f.Returns)
+		require.Equal(t, fn.Lang, f.Lang)
+		require.Equal(t, fn.Body, f.Body)
+		require.Equal(t, fn.Volatility, f.Volatility)
+	})
+}
+
+func TestPostgres_MaterializedViewRoundTrip(t *testing.T) {
+	pgRun(t, func(t *pgTest) {
+		s := schema.New("materialized_roundtrip")
+		_, err := t.db.Exec("CREATE SCHEMA " + s.Name)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := t.db.Exec("DROP SCHEMA IF EXISTS " + s.Name + " CASCADE")
+			require.NoError(t, err)
+		})
+		mv := postgres.NewMaterializedView("atlas_numbers", "SELECT 1 AS id").SetSchema(s).
+			AddColumns(schema.NewNullIntColumn("id", "integer"))
+		opts := &postgres.MaterializedViewOptions{Unpopulated: true}
+		if t.version != "postgres10" && t.version != "postgres11" {
+			opts.AccessMethod = "heap"
+		}
+		mv.Attrs = append(mv.Attrs, opts)
+		s.AddObjects(mv)
+		t.migrate(&schema.AddObject{O: mv})
+		r, err := t.drv.(*postgres.Driver).InspectRealm(context.Background(), &schema.InspectRealmOption{
+			Schemas: []string{s.Name},
+			Mode:    schema.InspectSchemas | schema.InspectViews,
+		})
+		require.NoError(t, err)
+		actual, ok := r.Schemas[0].Object(func(o schema.Object) bool {
+			m, ok := o.(*postgres.MaterializedView)
+			return ok && m.Name == mv.Name
+		})
+		require.True(t, ok)
+		var inspected postgres.MaterializedViewOptions
+		for _, attr := range actual.(*postgres.MaterializedView).Attrs {
+			if o, ok := attr.(*postgres.MaterializedViewOptions); ok {
+				inspected = *o
+			}
+		}
+		require.True(t, inspected.Unpopulated)
+		changes, err := t.drv.(*postgres.Driver).SchemaDiff(r.Schemas[0], s)
+		require.NoError(t, err)
+		require.Empty(t, changes)
+	})
+}
+
+func TestPostgres_TriggerRoundTrip(t *testing.T) {
+	pgRun(t, func(t *pgTest) {
+		s := schema.New("trigger_roundtrip")
+		_, err := t.db.Exec("CREATE SCHEMA " + s.Name)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := t.db.Exec("DROP SCHEMA IF EXISTS " + s.Name + " CASCADE")
+			require.NoError(t, err)
+		})
+		table := schema.NewTable("users").SetSchema(s).AddColumns(schema.NewIntColumn("id", "int"))
+		fn := &postgres.Function{
+			Name: "audit_user", Schema: s, Returns: "trigger",
+			Lang: "plpgsql", Body: "BEGIN RETURN NEW; END", Volatility: "VOLATILE",
+		}
+		trigger := &schema.Trigger{
+			Name: "audit", Table: table, ActionTime: "AFTER", Events: []string{"INSERT"}, ForEach: "ROW", Func: fn,
+			Attrs: []schema.Attr{&postgres.TriggerEnabled{V: "R"}, &schema.Comment{Text: "audit inserts"}},
+		}
+		t.migrate(&schema.AddTable{T: table}, &schema.AddObject{O: fn}, &schema.AddTrigger{T: trigger})
+		r, err := t.drv.(*postgres.Driver).InspectRealm(context.Background(), &schema.InspectRealmOption{
+			Schemas: []string{s.Name},
+			Mode:    schema.InspectSchemas | schema.InspectTables | schema.InspectFuncs | schema.InspectTriggers,
+		})
+		require.NoError(t, err)
+		actual, ok := r.Schemas[0].Tables[0].Trigger(trigger.Name)
+		require.True(t, ok)
+		var enabled, comment string
+		for _, attr := range actual.Attrs {
+			switch attr := attr.(type) {
+			case *postgres.TriggerEnabled:
+				enabled = attr.V
+			case *schema.Comment:
+				comment = attr.Text
+			}
+		}
+		require.Equal(t, "R", enabled)
+		require.Equal(t, "audit inserts", comment)
 	})
 }
 
@@ -976,7 +1152,7 @@ table "with_default" {
 			"--url", fmt.Sprintf("file://%s", filepath.Join(dir, "schema.hcl")),
 			"--dev-url", fmt.Sprintf("postgres://postgres:pass@localhost:%d/normalized_realm?sslmode=disable", t.port),
 		).CombinedOutput()
-		require.NoError(t, err)
+		require.NoError(t, err, string(out))
 		require.Equal(t, `table "posts" {
   schema = schema.other
   column "id" {

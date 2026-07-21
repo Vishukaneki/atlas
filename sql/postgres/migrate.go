@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,9 +92,13 @@ func (s *state) plan(changes []schema.Change) error {
 		case *schema.DropTable:
 			err = s.dropTable(c)
 		case *schema.AddView:
-			s.addView(c)
+			if err = s.validateView(c.V); err == nil {
+				s.addView(c)
+			}
 		case *schema.ModifyView:
-			s.modifyView(c)
+			if err = s.validateView(c.To); err == nil {
+				s.modifyView(c)
+			}
 		case *schema.RenameView:
 			s.renameView(c)
 		case *schema.DropView:
@@ -125,6 +130,7 @@ func (s *state) plan(changes []schema.Change) error {
 // topLevel executes first the changes for creating or dropping schemas and
 // create objects that tables might depend on.
 func (s *state) topLevel(changes []schema.Change) ([]schema.Change, error) {
+	changes = expandReplacements(changes, s.accessMethod)
 	planned := make([]schema.Change, 0, len(changes))
 	for _, c := range changes {
 		switch c := c.(type) {
@@ -198,12 +204,52 @@ func (s *state) topLevel(changes []schema.Change) ([]schema.Change, error) {
 	return planned, nil
 }
 
+// expandReplacements exposes destructive object lifecycles to the dependency sorter.
+// Keeping DROP/CREATE statements hidden inside Modify changes prevents dependents from
+// being ordered around the replacement correctly.
+func expandReplacements(changes []schema.Change, defaultAccessMethod string) []schema.Change {
+	expanded := make([]schema.Change, 0, len(changes))
+	for _, change := range changes {
+		switch c := change.(type) {
+		case *schema.ModifyView:
+			if !viewColumnsReplaceable(c.From, c.To) {
+				expanded = append(expanded, &schema.DropView{V: c.From}, &schema.AddView{V: c.To})
+				continue
+			}
+		case *schema.ModifyObject:
+			switch from := c.From.(type) {
+			case *Function:
+				if to, ok := c.To.(*Function); ok && from.Returns != to.Returns {
+					expanded = append(expanded, &schema.DropObject{O: from}, &schema.AddObject{O: to})
+					continue
+				}
+			case *MaterializedView:
+				if to, ok := c.To.(*MaterializedView); ok && materializedViewRecreate(from, to, defaultAccessMethod) {
+					expanded = append(expanded, &schema.DropObject{O: from}, &schema.AddObject{O: to})
+					continue
+				}
+			}
+		}
+		expanded = append(expanded, change)
+	}
+	return expanded
+}
+
 // addTable builds and executes the query for creating a table in a schema.
 func (s *state) addTable(add *schema.AddTable) error {
 	var (
-		errs []string
-		b    = s.Build("CREATE TABLE")
+		errs        []string
+		deferred    []schema.Change
+		foreignKeys []*schema.ForeignKey
+		b           = s.Build("CREATE TABLE")
 	)
+	for _, fk := range add.T.ForeignKeys {
+		if sqlx.Has(fk.Attrs, &NotValid{}) {
+			deferred = append(deferred, &schema.AddForeignKey{F: fk})
+		} else {
+			foreignKeys = append(foreignKeys, fk)
+		}
+	}
 	if sqlx.Has(add.Extra, &schema.IfNotExists{}) {
 		b.P("IF NOT EXISTS")
 	}
@@ -230,14 +276,18 @@ func (s *state) addTable(add *schema.AddTable) error {
 				}
 			}
 		}
-		if len(add.T.ForeignKeys) > 0 {
+		if len(foreignKeys) > 0 {
 			b.Comma()
-			s.fks(b, add.T.ForeignKeys...)
+			s.fks(b, foreignKeys...)
 		}
 		for _, attr := range add.T.Attrs {
 			if c, ok := attr.(*schema.Check); ok {
-				b.Comma().NL()
-				check(b, c)
+				if sqlx.Has(c.Attrs, &NotValid{}) {
+					deferred = append(deferred, &schema.AddCheck{C: c})
+				} else {
+					b.Comma().NL()
+					check(b, c)
+				}
 			}
 		}
 	})
@@ -269,6 +319,11 @@ func (s *state) addTable(add *schema.AddTable) error {
 	}
 	s.addComments(add, add.T)
 	s.addTableAttrs(add)
+	if len(deferred) > 0 {
+		if err := s.alterTable(add.T, deferred); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -326,6 +381,10 @@ func (s *state) addView(add *schema.AddView) {
 
 func (s *state) dropView(drop *schema.DropView) {
 	create := s.createView("CREATE VIEW", drop.V)
+	var reverse any = create
+	if c := (schema.Comment{}); sqlx.Has(drop.V.Attrs, &c) {
+		reverse = []string{create, s.viewComment(nil, drop.V, c.Text, "").Cmd}
+	}
 	b := s.Build("DROP VIEW")
 	if sqlx.Has(drop.Extra, &schema.IfExists{}) {
 		b.P("IF EXISTS")
@@ -338,7 +397,7 @@ func (s *state) dropView(drop *schema.DropView) {
 		Cmd:     b.String(),
 		Source:  drop,
 		Comment: fmt.Sprintf("drop %q view", drop.V.Name),
-		Reverse: create,
+		Reverse: reverse,
 	})
 }
 
@@ -378,10 +437,20 @@ func (s *state) addTrigger(add *schema.AddTrigger) {
 	if c := (schema.Comment{}); sqlx.Has(add.T.Attrs, &c) {
 		s.append(s.triggerComment(add, add.T, c.Text, ""))
 	}
+	if mode := triggerEnabled(add.T.Attrs); mode != "" && mode != "O" {
+		s.append(s.setTriggerEnabled(add, add.T, mode, "O"))
+	}
 }
 
 func (s *state) dropTrigger(drop *schema.DropTrigger) {
 	create, dropT := s.createDropTrigger(drop.T)
+	reverse := []string{create}
+	if c := (schema.Comment{}); sqlx.Has(drop.T.Attrs, &c) {
+		reverse = append(reverse, s.triggerComment(nil, drop.T, c.Text, "").Cmd)
+	}
+	if mode := triggerEnabled(drop.T.Attrs); mode != "" && mode != "O" {
+		reverse = append(reverse, s.setTriggerEnabled(nil, drop.T, mode, "O").Cmd)
+	}
 	if sqlx.Has(drop.Extra, &schema.IfExists{}) {
 		dropT = s.Build("DROP TRIGGER").P("IF EXISTS").Ident(drop.T.Name).P("ON").Table(drop.T.Table).String()
 	}
@@ -389,11 +458,21 @@ func (s *state) dropTrigger(drop *schema.DropTrigger) {
 		Cmd:     dropT,
 		Source:  drop,
 		Comment: fmt.Sprintf("drop %q trigger", drop.T.Name),
-		Reverse: create,
+		Reverse: func() any {
+			if len(reverse) == 1 {
+				return reverse[0]
+			}
+			return reverse
+		}(),
 	})
 }
 
 func (s *state) modifyTrigger(modify *schema.ModifyTrigger) {
+	fromMode, toMode := triggerEnabled(modify.From.Attrs), triggerEnabled(modify.To.Attrs)
+	if triggerDefinitionEqual(modify.From, modify.To) && fromMode != toMode {
+		s.append(s.setTriggerEnabled(modify, modify.To, toMode, fromMode))
+		return
+	}
 	create, _ := s.createDropTrigger(modify.To)
 	_, drop := s.createDropTrigger(modify.From)
 	recreate, _ := s.createDropTrigger(modify.From)
@@ -417,6 +496,60 @@ func (s *state) modifyTrigger(modify *schema.ModifyTrigger) {
 		}
 		s.append(s.triggerComment(modify, modify.To, to, from))
 	}
+	if toMode != "" && toMode != "O" {
+		s.append(s.setTriggerEnabled(modify, modify.To, toMode, "O"))
+	}
+}
+
+func viewColumnsReplaceable(from, to *schema.View) bool {
+	if len(from.Columns) > len(to.Columns) {
+		return false
+	}
+	for i := range from.Columns {
+		if from.Columns[i].Name != to.Columns[i].Name || !reflect.DeepEqual(from.Columns[i].Type, to.Columns[i].Type) {
+			return false
+		}
+	}
+	return true
+}
+
+func triggerDefinitionEqual(from, to *schema.Trigger) bool {
+	return !sqlx.BodyDefChanged(from.Def, to.Def) &&
+		from.ActionTime == to.ActionTime && from.ForEach == to.ForEach && from.When == to.When &&
+		reflect.DeepEqual(from.Events, to.Events) && reflect.DeepEqual(from.Args, to.Args) &&
+		reflect.DeepEqual(from.Func, to.Func) && commentText(from.Attrs) == commentText(to.Attrs)
+}
+
+func commentText(attrs []schema.Attr) string {
+	var c schema.Comment
+	sqlx.Has(attrs, &c)
+	return c.Text
+}
+
+func triggerEnabled(attrs []schema.Attr) string {
+	var e TriggerEnabled
+	if sqlx.Has(attrs, &e) {
+		return e.V
+	}
+	return "O"
+}
+
+func (s *state) setTriggerEnabled(src schema.Change, t *schema.Trigger, to, from string) *migrate.Change {
+	command := func(mode string) string {
+		b := s.Build("ALTER TABLE").Table(t.Table)
+		switch mode {
+		case "D":
+			b.P("DISABLE TRIGGER")
+		case "R":
+			b.P("ENABLE REPLICA TRIGGER")
+		case "A":
+			b.P("ENABLE ALWAYS TRIGGER")
+		default:
+			b.P("ENABLE TRIGGER")
+		}
+		return b.Ident(t.Name).String()
+	}
+	return &migrate.Change{Cmd: command(to), Reverse: command(from), Source: src, Comment: fmt.Sprintf("set enable mode for trigger %q", t.Name)}
 }
 
 func (s *state) renameTrigger(rename *schema.RenameTrigger) {
@@ -532,6 +665,12 @@ func (s *state) modifyTable(modify *schema.ModifyTable) error {
 				Reverse: s.Build("ALTER INDEX").SchemaResource(modify.T.Schema, change.To.Name).P("RENAME TO").Ident(change.From.Name).String(),
 			})
 		case *schema.ModifyForeignKey:
+			if change.Change == schema.ChangeAttr &&
+				sqlx.Has(change.From.Attrs, &NotValid{}) &&
+				!sqlx.Has(change.To.Attrs, &NotValid{}) {
+				alter = append(alter, &ValidateConstraint{Name: change.To.Symbol})
+				continue
+			}
 			// Foreign-key modification is translated into 2 steps.
 			// Dropping the current foreign key and creating a new one.
 			alter = append(alter, &schema.DropForeignKey{
@@ -622,6 +761,12 @@ type (
 		Name  string        // Name of the constraint.
 		Using *schema.Index // Index to use for the constraint.
 	}
+	// ValidateConstraint validates a CHECK or foreign-key constraint that was
+	// created with NOT VALID. PostgreSQL does not support reversing this action.
+	ValidateConstraint struct {
+		schema.Change
+		Name string
+	}
 )
 
 // alterTable modifies the given table by executing on it a list of changes in one SQL statement.
@@ -703,7 +848,7 @@ func (s *state) alterTable(t *schema.Table, changes []schema.Change) error {
 				reverse = append(reverse, &schema.AddPrimaryKey{P: change.P})
 			case *schema.AddForeignKey:
 				s.fks(b.P("ADD"), change.F)
-				if sqlx.Has(change.Extra, &NotValid{}) {
+				if sqlx.Has(change.Extra, &NotValid{}) || sqlx.Has(change.F.Attrs, &NotValid{}) {
 					b.P("NOT VALID")
 				}
 				reverse = append(reverse, &schema.DropForeignKey{F: change.F})
@@ -714,9 +859,15 @@ func (s *state) alterTable(t *schema.Table, changes []schema.Change) error {
 				}
 				b.Ident(change.F.Symbol)
 				reverse = append(reverse, &schema.AddForeignKey{F: change.F})
+			case *ValidateConstraint:
+				if change.Name == "" {
+					return errors.New("cannot validate unnamed constraint")
+				}
+				b.P("VALIDATE CONSTRAINT").Ident(change.Name)
+				reversible = false
 			case *schema.AddCheck:
 				check(b.P("ADD"), change.C)
-				if sqlx.Has(change.Extra, &NotValid{}) {
+				if sqlx.Has(change.Extra, &NotValid{}) || sqlx.Has(change.C.Attrs, &NotValid{}) {
 					b.P("NOT VALID")
 				}
 				// Reverse operation is supported if
@@ -733,11 +884,20 @@ func (s *state) alterTable(t *schema.Table, changes []schema.Change) error {
 					return errors.New("cannot modify unnamed check constraint")
 				case change.From.Name != change.To.Name:
 					return fmt.Errorf("mismatch check constraint names: %q != %q", change.From.Name, change.To.Name)
+				case change.From.Expr == change.To.Expr &&
+					sqlx.Has(change.From.Attrs, &NoInherit{}) == sqlx.Has(change.To.Attrs, &NoInherit{}) &&
+					sqlx.Has(change.From.Attrs, &NotValid{}) && !sqlx.Has(change.To.Attrs, &NotValid{}):
+					b.P("VALIDATE CONSTRAINT").Ident(change.To.Name)
+					reversible = false
 				case change.From.Expr != change.To.Expr,
 					sqlx.Has(change.From.Attrs, &NoInherit{}) && !sqlx.Has(change.To.Attrs, &NoInherit{}),
-					!sqlx.Has(change.From.Attrs, &NoInherit{}) && sqlx.Has(change.To.Attrs, &NoInherit{}):
+					!sqlx.Has(change.From.Attrs, &NoInherit{}) && sqlx.Has(change.To.Attrs, &NoInherit{}),
+					sqlx.Has(change.From.Attrs, &NotValid{}) != sqlx.Has(change.To.Attrs, &NotValid{}):
 					b.P("DROP CONSTRAINT").Ident(change.From.Name).Comma().P("ADD")
 					check(b, change.To)
+					if sqlx.Has(change.To.Attrs, &NotValid{}) {
+						b.P("NOT VALID")
+					}
 				default:
 					return errors.New("unknown check constraint change")
 				}
@@ -1059,6 +1219,16 @@ func (s *state) domainComment(src schema.Change, d *DomainType, to, from string)
 	}
 }
 
+func (s *state) enumComment(src schema.Change, e *schema.EnumType, to, from string) *migrate.Change {
+	b := s.Build("COMMENT ON TYPE").P(s.enumIdent(e)).P("IS")
+	return &migrate.Change{
+		Cmd:     b.Clone().P(quote(to)).String(),
+		Source:  src,
+		Comment: fmt.Sprintf("set comment to enum: %q", e.T),
+		Reverse: b.Clone().P(quote(from)).String(),
+	}
+}
+
 func (s *state) dropIndexes(src schema.Change, t *schema.Table, drops ...*schema.DropIndex) error {
 	adds := make([]*schema.AddIndex, len(drops))
 	for i, d := range drops {
@@ -1090,7 +1260,7 @@ func (s *state) alterEnum(modify *schema.ModifyObject) error {
 		fromV[v] = i
 	}
 	toV := make(map[string]int, len(to.Values))
-	for i, v := range from.Values {
+	for i, v := range to.Values {
 		toV[v] = i
 	}
 	for v := range fromV {
@@ -1120,6 +1290,13 @@ func (s *state) alterEnum(modify *schema.ModifyObject) error {
 		default:
 			return fmt.Errorf("reordering enum %q value %q is not supported", from.T, v)
 		}
+	}
+	if change := sqlx.CommentDiff(from.Attrs, to.Attrs); change != nil {
+		cfrom, cto, err := commentChange(change)
+		if err != nil {
+			return err
+		}
+		s.append(s.enumComment(modify, to, cto, cfrom))
 	}
 	return nil
 }
@@ -1206,7 +1383,14 @@ func (s *state) column(b *sqlx.Builder, c *schema.Column) error {
 	case hasX:
 		x := &schema.GeneratedExpr{}
 		sqlx.Has(c.Attrs, x)
-		b.P("GENERATED ALWAYS AS", sqlx.MayWrap(x.Expr), "STORED")
+		kind := generatedType(x.Type)
+		if kind == "VIRTUAL" && s.version != 0 && s.version < 18_00_00 {
+			return fmt.Errorf("virtual generated column %q requires PostgreSQL 18 or later", c.Name)
+		}
+		if kind != "STORED" && kind != "VIRTUAL" {
+			return fmt.Errorf("unsupported generated column type %q for column %q", x.Type, c.Name)
+		}
+		b.P("GENERATED ALWAYS AS", sqlx.MayWrap(x.Expr), kind)
 	}
 	return nil
 }
@@ -1294,6 +1478,12 @@ func (s *state) partAttrs(b *sqlx.Builder, idx *schema.Index, p *schema.IndexPar
 }
 
 func (s *state) index(b *sqlx.Builder, idx *schema.Index) error {
+	if c := (IndexInclude{}); sqlx.Has(idx.Attrs, &c) && s.version != 0 && !s.supportsIndexInclude() {
+		return fmt.Errorf("index %q uses INCLUDE, which requires PostgreSQL 11 or later", idx.Name)
+	}
+	if n := (IndexNullsDistinct{}); sqlx.Has(idx.Attrs, &n) && !n.V && s.version != 0 && !s.supportsIndexNullsDistinct() {
+		return fmt.Errorf("index %q uses NULLS NOT DISTINCT, which requires PostgreSQL 15 or later", idx.Name)
+	}
 	// Avoid appending the default method.
 	if t := (IndexType{}); sqlx.Has(idx.Attrs, &t) && strings.ToUpper(t.T) != IndexTypeBTree {
 		b.P("USING", t.T)
@@ -1622,6 +1812,9 @@ func (s *state) createDomain(d *DomainType) (string, error) {
 		return "", err
 	}
 	b := s.Build("CREATE DOMAIN").P(s.domainIdent(d)).P("AS", t)
+	if c := (schema.Collation{}); sqlx.Has(d.Attrs, &c) {
+		b.P("COLLATE").Ident(c.V)
+	}
 	if d.Default != nil {
 		b.P("DEFAULT", exprString(d.Default))
 	}
@@ -1637,6 +1830,10 @@ func (s *state) createDomain(d *DomainType) (string, error) {
 func (s *state) alterDomain(src schema.Change, from, to *DomainType) error {
 	if domainTypeName(from) != domainTypeName(to) {
 		return fmt.Errorf("altering domain base type for %q is not supported", to.T)
+	}
+	var fromCollation, toCollation schema.Collation
+	if sqlx.Has(from.Attrs, &fromCollation) != sqlx.Has(to.Attrs, &toCollation) || fromCollation.V != toCollation.V {
+		return fmt.Errorf("altering collation for domain %q is not supported by PostgreSQL", to.T)
 	}
 	name := s.domainIdent(to)
 	if exprString(from.Default) != exprString(to.Default) {
@@ -1776,7 +1973,12 @@ func (s *state) createTrigger(t *schema.Trigger) string {
 			b.P(t.When)
 		})
 	}
-	return b.P("EXECUTE FUNCTION").P(s.triggerFunctionSignature(t)).String()
+	if s.version != 0 && s.version < 11_00_00 {
+		b.P("EXECUTE PROCEDURE")
+	} else {
+		b.P("EXECUTE FUNCTION")
+	}
+	return b.P(s.triggerFunctionSignature(t)).String()
 }
 
 func (s *state) triggerFunctionSignature(t *schema.Trigger) string {
@@ -1850,6 +2052,14 @@ func (s *state) createView(cmd string, v *schema.View) string {
 		})
 	}
 	return b.P("AS").P(sqlx.TrimViewExtra(v.Def)).String()
+}
+
+func (s *state) validateView(v *schema.View) error {
+	var o ViewOptions
+	if sqlx.Has(v.Attrs, &o) && o.SecurityInvoker && s.version != 0 && s.version < 15_00_00 {
+		return fmt.Errorf("view %q uses security_invoker, which requires PostgreSQL 15 or later", v.Name)
+	}
+	return nil
 }
 
 func viewOptions(attrs []schema.Attr) []string {

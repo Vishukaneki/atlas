@@ -71,12 +71,16 @@ type (
 
 	// materializedView holds a specification for a Postgres materialized view.
 	materializedView struct {
-		Name      string            `spec:",name"`
-		Qualifier string            `spec:",qualifier"`
-		Schema    *schemahcl.Ref    `spec:"schema"`
-		As        cty.Value         `spec:"as"`
-		Columns   []*sqlspec.Column `spec:"column"`
-		Indexes   []*sqlspec.Index  `spec:"index"`
+		Name          string            `spec:",name"`
+		Qualifier     string            `spec:",qualifier"`
+		Schema        *schemahcl.Ref    `spec:"schema"`
+		As            cty.Value         `spec:"as"`
+		Columns       []*sqlspec.Column `spec:"column"`
+		Indexes       []*sqlspec.Index  `spec:"index"`
+		Unpopulated   bool              `spec:"unpopulated,omitempty"`
+		AccessMethod  string            `spec:"access_method,omitempty"`
+		Tablespace    string            `spec:"tablespace,omitempty"`
+		StorageParams []string          `spec:"storage_params,omitempty"`
 		schemahcl.DefaultExtension
 	}
 
@@ -142,6 +146,7 @@ type (
 		Execute *schemahcl.Ref `spec:"execute"`
 		Args    []string       `spec:"args,omitempty"`
 		When    string         `spec:"when,omitempty"`
+		Enabled string         `spec:"enabled,omitempty"`
 		schemahcl.DefaultExtension
 	}
 
@@ -445,7 +450,7 @@ var (
 			schemahcl.WithScopedEnums("table.index.type", IndexTypeBTree, IndexTypeBRIN, IndexTypeHash, IndexTypeGIN, IndexTypeGiST, "GiST", IndexTypeSPGiST, "SPGiST"),
 			schemahcl.WithScopedEnums("table.partition.type", PartitionTypeRange, PartitionTypeList, PartitionTypeHash),
 			schemahcl.WithScopedEnums("table.column.identity.generated", GeneratedTypeAlways, GeneratedTypeByDefault),
-			schemahcl.WithScopedEnums("table.column.as.type", "STORED"),
+			schemahcl.WithScopedEnums("table.column.as.type", "STORED", "VIRTUAL"),
 			schemahcl.WithScopedEnums("table.foreign_key.on_update", specutil.ReferenceVars...),
 			schemahcl.WithScopedEnums("table.foreign_key.on_delete", specutil.ReferenceVars...),
 			schemahcl.WithScopedEnums("table.index.on.ops", func() (ops []string) {
@@ -469,7 +474,7 @@ var (
 // ForeignKeySpecs into ForeignKeys, as the target tables do not necessarily exist in the schema
 // at this point. Instead, the linking is done by the convertSchema function.
 func convertTable(spec *sqlspec.Table, parent *schema.Schema) (*schema.Table, error) {
-	t, err := specutil.Table(spec, parent, convertColumn, convertPK, convertIndex, specutil.Check)
+	t, err := specutil.Table(spec, parent, convertColumn, convertPK, convertIndex, convertCheck)
 	if err != nil {
 		return nil, err
 	}
@@ -486,6 +491,36 @@ func convertTable(spec *sqlspec.Table, parent *schema.Schema) (*schema.Table, er
 		return nil, err
 	}
 	return t, nil
+}
+
+func convertForeignKey(spec *sqlspec.ForeignKey, fk *schema.ForeignKey) error {
+	if attr, ok := spec.Attr("not_valid"); ok {
+		v, err := attr.Bool()
+		if err != nil {
+			return err
+		}
+		if v {
+			fk.Attrs = append(fk.Attrs, &NotValid{})
+		}
+	}
+	return nil
+}
+
+func convertCheck(spec *sqlspec.Check) (*schema.Check, error) {
+	c, err := specutil.Check(spec)
+	if err != nil {
+		return nil, err
+	}
+	if attr, ok := spec.Attr("not_valid"); ok {
+		v, err := attr.Bool()
+		if err != nil {
+			return nil, err
+		}
+		if v {
+			c.Attrs = append(c.Attrs, &NotValid{})
+		}
+	}
+	return c, nil
 }
 
 // convertUnique converts the unique constraints into indexes.
@@ -704,12 +739,26 @@ func convertIndex(spec *sqlspec.Index, t *schema.Table) (*schema.Index, error) {
 
 // convertIndexPK converts the index parameters shared between primary and secondary indexes.
 func convertIndexPK(spec specutil.Attrer, t *schema.Table, idx *schema.Index) error {
+	var storage IndexStorageParams
+	var hasStorage bool
 	if attr, ok := spec.Attr("page_per_range"); ok {
 		p, err := attr.Int64()
 		if err != nil {
 			return err
 		}
-		idx.Attrs = append(idx.Attrs, &IndexStorageParams{PagesPerRange: p})
+		storage.PagesPerRange = p
+		hasStorage = true
+	}
+	if attr, ok := spec.Attr("auto_summarize"); ok {
+		v, err := attr.Bool()
+		if err != nil {
+			return err
+		}
+		storage.AutoSummarize = v
+		hasStorage = true
+	}
+	if hasStorage {
+		idx.Attrs = append(idx.Attrs, &storage)
 	}
 	if attr, ok := spec.Attr("include"); ok {
 		refs, err := attr.Refs()
@@ -982,6 +1031,12 @@ func convertMaterializedViews(specs []*materializedView, r *schema.Realm) error 
 			return fmt.Errorf("materialized view %q missing string as expression", spec.Name)
 		}
 		m := NewMaterializedView(spec.Name, spec.As.AsString()).SetSchema(s)
+		if spec.Unpopulated || spec.AccessMethod != "" || spec.Tablespace != "" || len(spec.StorageParams) > 0 {
+			m.Attrs = append(m.Attrs, &MaterializedViewOptions{
+				Unpopulated: spec.Unpopulated, AccessMethod: spec.AccessMethod,
+				Tablespace: spec.Tablespace, StorageParams: spec.StorageParams,
+			})
+		}
 		t := m.table()
 		for _, c := range spec.Columns {
 			col, err := convertColumn(c, t)
@@ -1089,6 +1144,12 @@ func materializedViewSpec(m *MaterializedView) (*materializedView, error) {
 	}
 	if c := (schema.Comment{}); sqlx.Has(m.Attrs, &c) {
 		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
+	}
+	if o := (MaterializedViewOptions{}); sqlx.Has(m.Attrs, &o) {
+		spec.Unpopulated = o.Unpopulated
+		spec.AccessMethod = o.AccessMethod
+		spec.Tablespace = o.Tablespace
+		spec.StorageParams = o.StorageParams
 	}
 	for _, c := range m.Columns {
 		col, err := tableColumnSpec(c, m.table())
@@ -1222,6 +1283,9 @@ func domainSpec(d *DomainType) (*domain, error) {
 	if c := (schema.Comment{}); sqlx.Has(d.Attrs, &c) {
 		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
 	}
+	if c := (schema.Collation{}); sqlx.Has(d.Attrs, &c) {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("collate", c.V))
+	}
 	return spec, nil
 }
 
@@ -1268,6 +1332,11 @@ func convertTriggers(specs []*trigger, r *schema.Realm) error {
 			Args:       spec.Args,
 			Deps:       []schema.Object{f},
 		}
+		if mode, err := triggerEnabledCode(spec.Enabled); err != nil {
+			return fmt.Errorf("trigger %q: %w", spec.Name, err)
+		} else if mode != "O" {
+			tr.Attrs = append(tr.Attrs, &TriggerEnabled{V: mode})
+		}
 		if attr, ok := spec.Attr("comment"); ok {
 			c, err := attr.String()
 			if err != nil {
@@ -1296,7 +1365,30 @@ func triggerSpec(t *schema.Trigger) *trigger {
 	if c := (schema.Comment{}); sqlx.Has(t.Attrs, &c) {
 		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
 	}
+	switch triggerEnabled(t.Attrs) {
+	case "D":
+		spec.Enabled = "disabled"
+	case "R":
+		spec.Enabled = "replica"
+	case "A":
+		spec.Enabled = "always"
+	}
 	return spec
+}
+
+func triggerEnabledCode(v string) (string, error) {
+	switch strings.ToLower(v) {
+	case "", "origin", "enabled":
+		return "O", nil
+	case "disabled":
+		return "D", nil
+	case "replica":
+		return "R", nil
+	case "always":
+		return "A", nil
+	default:
+		return "", fmt.Errorf("invalid enabled mode %q", v)
+	}
 }
 
 func tableByRef(r *schema.Realm, ref *schemahcl.Ref) (*schema.Table, error) {
@@ -1380,8 +1472,8 @@ func tableSpec(t *schema.Table) (*sqlspec.Table, error) {
 		tableColumnSpec,
 		pkSpec,
 		indexSpec,
-		specutil.FromForeignKey,
-		specutil.FromCheck,
+		fromForeignKey,
+		fromCheck,
 	)
 	if err != nil {
 		return nil, err
@@ -1412,6 +1504,25 @@ func tableSpec(t *schema.Table) (*sqlspec.Table, error) {
 	}
 	tableAttrsSpec(t, spec)
 	return spec, nil
+}
+
+func fromForeignKey(fk *schema.ForeignKey) (*sqlspec.ForeignKey, error) {
+	spec, err := specutil.FromForeignKey(fk)
+	if err != nil {
+		return nil, err
+	}
+	if sqlx.Has(fk.Attrs, &NotValid{}) {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.BoolAttr("not_valid", true))
+	}
+	return spec, nil
+}
+
+func fromCheck(c *schema.Check) *sqlspec.Check {
+	spec := specutil.FromCheck(c)
+	if sqlx.Has(c.Attrs, &NotValid{}) {
+		spec.Extra.Attrs = append(spec.Extra.Attrs, schemahcl.BoolAttr("not_valid", true))
+	}
+	return spec
 }
 
 func pkSpec(idx *schema.Index) (*sqlspec.PrimaryKey, error) {
@@ -1458,7 +1569,12 @@ func indexPKSpec(idx *schema.Index, attrs []*schemahcl.Attr) []*schemahcl.Attr {
 		attrs = append(attrs, schemahcl.RefsAttr("include", refs...))
 	}
 	if p, ok := indexStorageParams(idx.Attrs); ok {
-		attrs = append(attrs, schemahcl.Int64Attr("page_per_range", p.PagesPerRange))
+		if p.PagesPerRange != 0 && p.PagesPerRange != defaultPagesPerRange {
+			attrs = append(attrs, schemahcl.Int64Attr("page_per_range", p.PagesPerRange))
+		}
+		if p.AutoSummarize {
+			attrs = append(attrs, schemahcl.BoolAttr("auto_summarize", true))
+		}
 	}
 	return attrs
 }
@@ -1721,5 +1837,11 @@ func formatTime() schemahcl.TypeSpecOption {
 	})
 }
 
-// generatedType returns the default and only type for a generated column.
-func generatedType(string) string { return "STORED" }
+// generatedType normalizes the generated-column kind. STORED remains the default
+// for backwards compatibility; PostgreSQL added VIRTUAL columns in version 18.
+func generatedType(t string) string {
+	if t == "" {
+		return "STORED"
+	}
+	return strings.ToUpper(t)
+}

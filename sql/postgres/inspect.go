@@ -221,6 +221,11 @@ func (i *inspect) inspectTables(ctx context.Context, r *schema.Realm, opts *sche
 		if err := i.columns(ctx, s); err != nil {
 			return err
 		}
+		if i.version >= 18_00_00 && !i.crdb {
+			if err := i.virtualGeneratedColumns(ctx, s); err != nil {
+				return err
+			}
+		}
 		if err := i.indexes(ctx, s); err != nil {
 			return err
 		}
@@ -341,10 +346,11 @@ func (i *inspect) materializedViews(ctx context.Context, realm *schema.Realm) er
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			vSchema, name, def string
-			comment            sql.NullString
+			vSchema, name, def                         string
+			comment, accessMethod, tablespace, options sql.NullString
+			populated                                  bool
 		)
-		if err := rows.Scan(&vSchema, &name, &def, &comment); err != nil {
+		if err := rows.Scan(&vSchema, &name, &def, &comment, &populated, &accessMethod, &tablespace, &options); err != nil {
 			return fmt.Errorf("postgres: scanning materialized view: %w", err)
 		}
 		s, ok := realm.Schema(vSchema)
@@ -354,6 +360,18 @@ func (i *inspect) materializedViews(ctx context.Context, realm *schema.Realm) er
 		m := NewMaterializedView(name, def).SetSchema(s)
 		if comment.Valid {
 			m.SetComment(comment.String)
+		}
+		o := &MaterializedViewOptions{Unpopulated: !populated, Tablespace: tablespace.String}
+		// Table access methods and the USING clause are supported since PostgreSQL 12.
+		// Keep the server default implicit to avoid noisy, version-dependent diffs.
+		if i.version >= 12_00_00 && accessMethod.String != i.accessMethod {
+			o.AccessMethod = accessMethod.String
+		}
+		if options.Valid {
+			o.StorageParams = strings.Split(strings.Trim(options.String, "{}"), ",")
+		}
+		if o.Unpopulated || o.AccessMethod != "" || o.Tablespace != "" || len(o.StorageParams) > 0 {
+			m.Attrs = append(m.Attrs, o)
 		}
 		s.AddObjects(m)
 	}
@@ -368,7 +386,8 @@ func (i *inspect) functions(ctx context.Context, realm *schema.Realm) error {
 	if len(args) == 0 {
 		return nil
 	}
-	rows, err := i.QueryContext(ctx, fmt.Sprintf(functionsQuery, nArgs(0, len(args))), args...)
+	query, hasSQLBody := i.functionsQuery()
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(query, nArgs(0, len(args))), args...)
 	if err != nil {
 		return fmt.Errorf("postgres: querying functions: %w", err)
 	}
@@ -380,10 +399,19 @@ func (i *inspect) functions(ctx context.Context, realm *schema.Realm) error {
 			cost, rowsN                                          float64
 			retSet                                               bool
 			securityDefiner, strict                              bool
+			sqlBody                                              bool
 			config, comment                                      sql.NullString
 		)
-		if err := rows.Scan(&fSchema, &name, &args, &returns, &lang, &body, &volatility, &securityDefiner, &strict, &cost, &rowsN, &retSet, &parallel, &config, &comment); err != nil {
+		values := []any{&fSchema, &name, &args, &returns, &lang, &body}
+		if hasSQLBody {
+			values = append(values, &sqlBody)
+		}
+		values = append(values, &volatility, &securityDefiner, &strict, &cost, &rowsN, &retSet, &parallel, &config, &comment)
+		if err := rows.Scan(values...); err != nil {
 			return fmt.Errorf("postgres: scanning function: %w", err)
+		}
+		if sqlBody {
+			return fmt.Errorf("postgres: inspecting SQL-standard body for function %q is not supported", name)
 		}
 		s, ok := realm.Schema(fSchema)
 		if !ok {
@@ -418,6 +446,17 @@ func (i *inspect) functions(ctx context.Context, realm *schema.Realm) error {
 		s.Objects = append(s.Objects, f)
 	}
 	return rows.Err()
+}
+
+func (i *inspect) functionsQuery() (string, bool) {
+	switch {
+	case i.version >= 14_00_00:
+		return functionsQuery14, true
+	case i.version >= 11_00_00:
+		return functionsQuery, false
+	default:
+		return functionsQuery10, false
+	}
 }
 
 func (i *inspect) sequences(ctx context.Context, realm *schema.Realm) error {
@@ -606,7 +645,7 @@ func (i *inspect) functionDeps(ctx context.Context, realm *schema.Realm) error {
 	if len(args) == 0 {
 		return nil
 	}
-	rows, err := i.QueryContext(ctx, fmt.Sprintf(functionDepsQuery, nArgs(0, len(args))), args...)
+	rows, err := i.QueryContext(ctx, fmt.Sprintf(i.functionDepsQuery(), nArgs(0, len(args))), args...)
 	if err != nil {
 		return fmt.Errorf("postgres: querying function dependencies: %w", err)
 	}
@@ -636,6 +675,13 @@ func (i *inspect) functionDeps(ctx context.Context, realm *schema.Realm) error {
 		}
 	}
 	return rows.Err()
+}
+
+func (i *inspect) functionDepsQuery() string {
+	if i.version >= 11_00_00 {
+		return functionDepsQuery
+	}
+	return functionDepsQuery10
 }
 
 func resolveDependency(realm *schema.Realm, refSchema, refName, refKind, refType, refArgs string) schema.Object {
@@ -719,21 +765,33 @@ func (i *inspect) materializedViewColumns(ctx context.Context, s *schema.Schema)
 	if len(names) == 0 {
 		return nil
 	}
-	rows, err := i.querySchemaObjects(ctx, columnsQuery, s, names)
+	rows, err := i.querySchemaObjects(ctx, materializedViewColumnsQuery, s, names)
 	if err != nil {
 		return fmt.Errorf("postgres: querying schema %q materialized view columns: %w", s.Name, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		if err := i.addColumnTo(s, rows, func(name string) (func(*schema.Column), error) {
-			m, ok := findMaterializedView(s, name)
-			if !ok {
-				return nil, fmt.Errorf("materialized view %q was not found in schema", name)
-			}
-			return func(c *schema.Column) { m.AddColumns(c) }, nil
-		}); err != nil {
-			return fmt.Errorf("postgres: %w", err)
+		var (
+			table, name, formatted string
+			nullable               bool
+			comment                sql.NullString
+		)
+		if err := rows.Scan(&table, &name, &formatted, &nullable, &comment); err != nil {
+			return fmt.Errorf("postgres: scanning materialized view column: %w", err)
 		}
+		m, ok := findMaterializedView(s, table)
+		if !ok {
+			return fmt.Errorf("materialized view %q was not found in schema", table)
+		}
+		typ, err := i.parseType(s, formatted)
+		if err != nil {
+			return fmt.Errorf("postgres: parsing materialized view column %q type: %w", name, err)
+		}
+		c := &schema.Column{Name: name, Type: &schema.ColumnType{Type: typ, Raw: formatted, Null: nullable}}
+		if comment.Valid {
+			c.SetComment(comment.String)
+		}
+		m.AddColumns(c)
 	}
 	return rows.Err()
 }
@@ -806,6 +864,46 @@ func (i *inspect) columns(ctx context.Context, s *schema.Schema) error {
 		}
 	}
 	return rows.Err()
+}
+
+// virtualGeneratedColumns records the generated-column kind introduced in PostgreSQL 18.
+// Older versions support only stored generated columns, and information_schema does not
+// expose the kind separately from the generation expression.
+func (i *inspect) virtualGeneratedColumns(ctx context.Context, s *schema.Schema) error {
+	rows, err := i.querySchema(ctx, virtualGeneratedColumnsQuery, s)
+	if err != nil {
+		return fmt.Errorf("postgres: querying schema %q virtual generated columns: %w", s.Name, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var table, column string
+		if err := rows.Scan(&table, &column); err != nil {
+			return fmt.Errorf("postgres: scanning virtual generated column: %w", err)
+		}
+		t, ok := s.Table(table)
+		if !ok {
+			return fmt.Errorf("postgres: table %q was not found in schema %q", table, s.Name)
+		}
+		c, ok := t.Column(column)
+		if !ok {
+			return fmt.Errorf("postgres: column %q was not found in table %q", column, table)
+		}
+		x, ok := generatedExpr(c.Attrs)
+		if !ok {
+			return fmt.Errorf("postgres: column %q in table %q is virtual but has no generation expression", column, table)
+		}
+		x.Type = "VIRTUAL"
+	}
+	return rows.Err()
+}
+
+func generatedExpr(attrs []schema.Attr) (*schema.GeneratedExpr, bool) {
+	for _, a := range attrs {
+		if x, ok := a.(*schema.GeneratedExpr); ok {
+			return x, true
+		}
+	}
+	return nil, false
 }
 
 // addColumn scans the current row and adds a new column from it to the scope (table or view).
@@ -988,13 +1086,17 @@ func (i *inspect) inspectEnums(ctx context.Context, r *schema.Realm) error {
 		var (
 			id       int64
 			ns, n, v string
+			comment  sql.NullString
 		)
-		if err := rows.Scan(&ns, &id, &n, &v); err != nil {
+		if err := rows.Scan(&ns, &id, &n, &comment, &v); err != nil {
 			return fmt.Errorf("postgres: scanning enum label: %w", err)
 		}
 		e, ok := ids[id]
 		if !ok {
 			e = &schema.EnumType{T: n}
+			if comment.Valid {
+				e.Attrs = append(e.Attrs, &schema.Comment{Text: comment.String})
+			}
 			ids[id] = e
 		}
 		if e.Schema == nil {
@@ -1026,12 +1128,12 @@ func (i *inspect) inspectDomains(ctx context.Context, r *schema.Realm) error {
 	domains := make(map[string]*DomainType)
 	for rows.Next() {
 		var (
-			schemaName, name, typ string
-			notNull               bool
-			def, comment          sql.NullString
-			checkName, checkExpr  sql.NullString
+			schemaName, name, typ   string
+			notNull                 bool
+			def, comment, collation sql.NullString
+			checkName, checkExpr    sql.NullString
 		)
-		if err := rows.Scan(&schemaName, &name, &typ, &notNull, &def, &comment, &checkName, &checkExpr); err != nil {
+		if err := rows.Scan(&schemaName, &name, &typ, &notNull, &def, &comment, &collation, &checkName, &checkExpr); err != nil {
 			return fmt.Errorf("postgres: scanning domain: %w", err)
 		}
 		s, ok := r.Schema(schemaName)
@@ -1059,6 +1161,9 @@ func (i *inspect) inspectDomains(ctx context.Context, r *schema.Realm) error {
 			}
 			if comment.Valid {
 				d.Attrs = append(d.Attrs, &schema.Comment{Text: comment.String})
+			}
+			if collation.Valid {
+				d.Attrs = append(d.Attrs, &schema.Collation{V: collation.String})
 			}
 			domains[key] = d
 			s.Objects = append(s.Objects, d)
@@ -1319,7 +1424,15 @@ func (i *inspect) fks(ctx context.Context, s *schema.Schema) error {
 		return fmt.Errorf("postgres: querying schema %q foreign keys: %w", s.Name, err)
 	}
 	defer rows.Close()
-	if err := sqlx.TypedSchemaFKs[*ReferenceOption](s, rows); err != nil {
+	if err := sqlx.TypedSchemaFKs[*ReferenceOption](s, rows, &sqlx.FKAttrScanner{
+		Columns: func() []any { return []any{new(bool)} },
+		ScanFunc: func(fk *schema.ForeignKey, values []any) error {
+			if !*values[0].(*bool) {
+				schema.ReplaceOrAppend(&fk.Attrs, &NotValid{})
+			}
+			return nil
+		},
+	}); err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
 	return rows.Err()
@@ -1344,19 +1457,16 @@ func (i *inspect) addChecks(s *schema.Schema, rows *sql.Rows) error {
 	names := make(map[tc]*schema.Check)
 	for rows.Next() {
 		var (
-			noInherit                            bool
-			table, name, column, clause, indexes string
+			noInherit, validated         bool
+			column                       sql.NullString
+			table, name, clause, indexes string
 		)
-		if err := rows.Scan(&table, &name, &clause, &column, &indexes, &noInherit); err != nil {
+		if err := rows.Scan(&table, &name, &clause, &column, &indexes, &noInherit, &validated); err != nil {
 			return fmt.Errorf("postgres: scanning check: %w", err)
 		}
 		t, ok := s.Table(table)
 		if !ok {
 			return fmt.Errorf("table %q was not found in schema", table)
-		}
-		c, ok := t.Column(column)
-		if !ok {
-			return fmt.Errorf("postgres: column %q was not found for check %q", column, name)
 		}
 		ck, ok := names[tc{t: table, n: name}]
 		if !ok {
@@ -1364,12 +1474,21 @@ func (i *inspect) addChecks(s *schema.Schema, rows *sql.Rows) error {
 			if noInherit {
 				ck.AddAttrs(&NoInherit{})
 			}
+			if !validated {
+				ck.AddAttrs(&NotValid{})
+			}
 			names[tc{t: table, n: name}] = ck
 			t.AddAttrs(ck)
 		}
-		c.AddAttrs(ck)
-		attr := ck.Attrs[0].(*CheckColumns)
-		attr.Columns = append(attr.Columns, column)
+		if column.Valid {
+			c, ok := t.Column(column.String)
+			if !ok {
+				return fmt.Errorf("postgres: column %q was not found for check %q", column.String, name)
+			}
+			c.AddAttrs(ck)
+			attr := ck.Attrs[0].(*CheckColumns)
+			attr.Columns = append(attr.Columns, column.String)
+		}
 	}
 	return nil
 }
@@ -1814,6 +1933,7 @@ type (
 	// NotValid describes the NOT VALID clause for the creation
 	// of check and foreign-key constraints.
 	NotValid struct {
+		schema.Attr
 		schema.Clause
 	}
 
@@ -1914,6 +2034,23 @@ func (f *Function) SpecName() string {
 func (f *Function) ObjectDeps() []schema.Object {
 	return f.Deps
 }
+
+// DependsOn exposes function replacement ordering to the generic change sorter.
+func (f *Function) DependsOn(change, other schema.Change) bool {
+	add, ok := change.(*schema.AddObject)
+	if !ok || add.O != f {
+		return false
+	}
+	drop, ok := other.(*schema.DropObject)
+	if !ok {
+		return false
+	}
+	old, ok := drop.O.(*Function)
+	return ok && sameFunction(f, old) && sqlx.SameSchema(f.Schema, old.Schema)
+}
+
+// DependencyOf implements sqlx.Depender.
+func (*Function) DependencyOf(schema.Change, schema.Change) bool { return false }
 
 // SpecType returns the type of the sequence.
 func (s *Sequence) SpecType() string {
@@ -2360,6 +2497,41 @@ WHERE
 ORDER BY
 	t1.table_name, t1.ordinal_position
 `
+	virtualGeneratedColumnsQuery = `
+SELECT
+	c.relname AS table_name,
+	a.attname AS column_name
+FROM
+	pg_catalog.pg_attribute AS a
+	JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE
+	n.nspname = $1
+	AND c.relname IN (%s)
+	AND a.attgenerated = 'v'
+ORDER BY
+	c.relname, a.attnum
+`
+	materializedViewColumnsQuery = `
+SELECT
+	c.relname AS table_name,
+	a.attname AS column_name,
+	pg_catalog.format_type(a.atttypid, a.atttypmod) AS format_type,
+	NOT a.attnotnull AS is_nullable,
+	pg_catalog.col_description(c.oid, a.attnum) AS comment
+FROM
+	pg_catalog.pg_class AS c
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+	JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid
+WHERE
+	n.nspname = $1
+	AND c.relname IN (%s)
+	AND c.relkind = 'm'
+	AND a.attnum > 0
+	AND NOT a.attisdropped
+ORDER BY
+	c.relname, a.attnum
+`
 	// Query to list views.
 	viewsQuery = `
 SELECT
@@ -2384,10 +2556,16 @@ SELECT
 	n.nspname AS view_schema,
 	c.relname AS view_name,
 	pg_get_viewdef(c.oid, true) AS view_definition,
-	pg_catalog.obj_description(c.oid, 'pg_class') AS comment
+	pg_catalog.obj_description(c.oid, 'pg_class') AS comment,
+	c.relispopulated AS populated,
+	CASE WHEN c.relam <> 0 THEN am.amname END AS access_method,
+	CASE WHEN c.reltablespace <> 0 THEN ts.spcname END AS tablespace,
+	c.reloptions AS options
 FROM
 	pg_catalog.pg_class AS c
 	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+	LEFT JOIN pg_catalog.pg_am AS am ON am.oid = c.relam
+	LEFT JOIN pg_catalog.pg_tablespace AS ts ON ts.oid = c.reltablespace
 	LEFT JOIN pg_depend AS d ON d.classid = 'pg_catalog.pg_class'::regclass::oid AND d.objid = c.oid AND d.deptype = 'e'
 WHERE
 	c.relkind = 'm'
@@ -2426,14 +2604,15 @@ WHERE
 ORDER BY
 	vn.nspname, vc.relname, ref_kind, ref_schema, ref_name
 `
-	functionsQuery = `
+	functionsQueryHead = `
 SELECT
 	n.nspname AS function_schema,
 	p.proname AS function_name,
 	pg_get_function_identity_arguments(p.oid) AS function_arguments,
 	pg_get_function_result(p.oid) AS function_result,
 	l.lanname AS function_language,
-	p.prosrc AS function_body,
+	p.prosrc AS function_body,`
+	functionsQueryTail = `
 	CASE p.provolatile
 		WHEN 'i' THEN 'IMMUTABLE'
 		WHEN 's' THEN 'STABLE'
@@ -2456,13 +2635,21 @@ FROM
 	JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
 	JOIN pg_catalog.pg_language AS l ON l.oid = p.prolang
 	LEFT JOIN pg_depend AS d ON d.classid = 'pg_catalog.pg_proc'::regclass::oid AND d.objid = p.oid AND d.deptype = 'e'
-WHERE
-	p.prokind = 'f'
+`
+	functionsQueryOrder = `
 	AND n.nspname IN (%s)
 	AND d.objid IS NULL
 ORDER BY
 	n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
 `
+	functionsQuery = functionsQueryHead + functionsQueryTail + `WHERE
+	p.prokind = 'f'` + functionsQueryOrder
+	functionsQuery10 = functionsQueryHead + functionsQueryTail + `WHERE
+	NOT p.proisagg
+	AND NOT p.proiswindow` + functionsQueryOrder
+	functionsQuery14 = functionsQueryHead + `
+	p.prosqlbody IS NOT NULL AS sql_body,` + functionsQueryTail + `WHERE
+	p.prokind = 'f'` + functionsQueryOrder
 	sequencesQuery = `
 SELECT
 	n.nspname AS sequence_schema,
@@ -2489,7 +2676,7 @@ WHERE
 ORDER BY
 	n.nspname, c.relname
 `
-	functionDepsQuery = `
+	functionDepsQueryHead = `
 SELECT
 	n.nspname AS function_schema,
 	p.proname AS function_name,
@@ -2510,8 +2697,9 @@ FROM
 	LEFT JOIN pg_catalog.pg_namespace AS tn ON tn.oid = t.typnamespace
 	LEFT JOIN pg_catalog.pg_proc AS dp ON d.refclassid = 'pg_catalog.pg_proc'::regclass::oid AND d.refobjid = dp.oid
 	LEFT JOIN pg_catalog.pg_namespace AS dn ON dn.oid = dp.pronamespace
-WHERE
-	p.prokind = 'f'
+
+`
+	functionDepsQueryTail = `
 	AND n.nspname IN (%s)
 	AND d.deptype IN ('n', 'a')
 	AND d.refobjid <> p.oid
@@ -2519,6 +2707,11 @@ WHERE
 ORDER BY
 	n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), ref_kind, ref_schema, ref_name
 `
+	functionDepsQuery = functionDepsQueryHead + `WHERE
+	p.prokind = 'f'` + functionDepsQueryTail
+	functionDepsQuery10 = functionDepsQueryHead + `WHERE
+	NOT p.proisagg
+	AND NOT p.proiswindow` + functionDepsQueryTail
 	triggersQuery = `
 SELECT
 	n.nspname AS table_schema,
@@ -2553,6 +2746,7 @@ SELECT
 	n.nspname AS schema_name,
 	e.enumtypid AS enum_id,
 	t.typname AS enum_name,
+	pg_catalog.obj_description(t.oid, 'pg_type') AS comment,
 	e.enumlabel AS enum_value
 FROM
 	pg_enum e
@@ -2571,11 +2765,14 @@ SELECT
 	t.typnotnull AS not_null,
 	pg_get_expr(t.typdefaultbin, 0) AS default_expr,
 	pg_catalog.obj_description(t.oid, 'pg_type') AS comment,
+	CASE WHEN t.typcollation <> bt.typcollation THEN coll.collname END AS collation,
 	c.conname AS check_name,
 	pg_get_expr(c.conbin, 0) AS check_expr
 FROM
 	pg_catalog.pg_type AS t
 	JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
+	JOIN pg_catalog.pg_type AS bt ON bt.oid = t.typbasetype
+	LEFT JOIN pg_catalog.pg_collation AS coll ON coll.oid = t.typcollation
 	LEFT JOIN pg_depend AS d ON d.classid = 'pg_catalog.pg_type'::regclass::oid AND d.objid = t.oid AND d.deptype = 'e'
 	LEFT JOIN pg_catalog.pg_constraint AS c ON c.contypid = t.oid AND c.contype = 'c'
 WHERE
@@ -2596,7 +2793,8 @@ SELECT
     a2.attname AS referenced_column_name,
     fk.referenced_schema_name,
     fk.confupdtype,
-    fk.confdeltype
+    fk.confdeltype,
+    fk.convalidated
 	FROM 
 	    (
 	    	SELECT
@@ -2611,7 +2809,8 @@ SELECT
 	      		unnest(con.conkey) AS conkey,
 	      		unnest(con.confkey) AS confkey,
 	      		con.confupdtype,
-	      		con.confdeltype
+                con.confdeltype,
+                con.convalidated
 	    	FROM pg_constraint con
 	    	JOIN pg_class t1 ON t1.oid = con.conrelid
 	    	JOIN pg_class t2 ON t2.oid = con.confrelid
@@ -2635,10 +2834,11 @@ SELECT
 	pg_get_expr(t1.conbin, t1.conrelid) as expression,
 	t2.attname as column_name,
 	t1.conkey as column_indexes,
-	t1.connoinherit as no_inherit
+	t1.connoinherit as no_inherit,
+	t1.convalidated as validated
 FROM
 	pg_constraint t1
-	JOIN pg_attribute t2
+	LEFT JOIN pg_attribute t2
 	ON t2.attrelid = t1.conrelid
 	AND t2.attnum = ANY (t1.conkey)
 	JOIN pg_class rel

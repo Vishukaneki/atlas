@@ -25,6 +25,15 @@ type MaterializedView struct {
 	Deps    []schema.Object
 }
 
+// MaterializedViewOptions describes physical and population options of a materialized view.
+type MaterializedViewOptions struct {
+	schema.Attr
+	Unpopulated   bool
+	AccessMethod  string
+	Tablespace    string
+	StorageParams []string
+}
+
 // NewMaterializedView returns a new materialized view.
 func NewMaterializedView(name, def string) *MaterializedView {
 	return &MaterializedView{Name: name, Def: def}
@@ -73,6 +82,23 @@ func (m *MaterializedView) SpecName() string { return m.Name }
 // ObjectDeps returns the objects this materialized view depends on.
 func (m *MaterializedView) ObjectDeps() []schema.Object { return m.Deps }
 
+// DependsOn exposes materialized-view replacement ordering to the generic sorter.
+func (m *MaterializedView) DependsOn(change, other schema.Change) bool {
+	add, ok := change.(*schema.AddObject)
+	if !ok || add.O != m {
+		return false
+	}
+	drop, ok := other.(*schema.DropObject)
+	if !ok {
+		return false
+	}
+	old, ok := drop.O.(*MaterializedView)
+	return ok && sameMaterializedView(m, old) && sqlx.SameSchema(m.Schema, old.Schema)
+}
+
+// DependencyOf implements sqlx.Depender.
+func (*MaterializedView) DependencyOf(schema.Change, schema.Change) bool { return false }
+
 func (m *MaterializedView) table() *schema.Table {
 	t := schema.NewTable(m.Name).SetSchema(m.Schema)
 	t.Columns = m.Columns
@@ -98,15 +124,29 @@ func sameMaterializedView(m1, m2 *MaterializedView) bool {
 	return m1.Name == m2.Name
 }
 
-func materializedViewChanged(m1, m2 *MaterializedView) bool {
-	return materializedViewRecreate(m1, m2) ||
+func materializedViewChanged(m1, m2 *MaterializedView, defaultAccessMethod string) bool {
+	return materializedViewRecreate(m1, m2, defaultAccessMethod) ||
 		materializedViewIndexesChanged(m1, m2) ||
-		!reflect.DeepEqual(m1.Attrs, m2.Attrs)
+		commentText(m1.Attrs) != commentText(m2.Attrs)
 }
 
-func materializedViewRecreate(m1, m2 *MaterializedView) bool {
+func materializedViewRecreate(m1, m2 *MaterializedView, defaultAccessMethod string) bool {
 	return sqlx.BodyDefChanged(m1.Def, m2.Def) ||
-		!materializedViewColumnsEqual(m1.Columns, m2.Columns)
+		!materializedViewColumnsEqual(m1.Columns, m2.Columns) ||
+		!materializedViewOptionsEqual(m1.Attrs, m2.Attrs, defaultAccessMethod)
+}
+
+func materializedViewOptionsEqual(a, b []schema.Attr, defaultAccessMethod string) bool {
+	var x, y MaterializedViewOptions
+	sqlx.Has(a, &x)
+	sqlx.Has(b, &y)
+	if x.AccessMethod == "" {
+		x.AccessMethod = defaultAccessMethod
+	}
+	if y.AccessMethod == "" {
+		y.AccessMethod = defaultAccessMethod
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 func materializedViewIndexesChanged(m1, m2 *MaterializedView) bool {
@@ -156,13 +196,20 @@ func materializedViewColumnsEqual(a, b []*schema.Column) bool {
 	}
 	for i := range a {
 		if a[i].Name != b[i].Name ||
-			!reflect.DeepEqual(a[i].Type, b[i].Type) ||
+			!materializedViewColumnTypeEqual(a[i].Type, b[i].Type) ||
 			!reflect.DeepEqual(a[i].Default, b[i].Default) ||
 			!reflect.DeepEqual(a[i].Attrs, b[i].Attrs) {
 			return false
 		}
 	}
 	return true
+}
+
+func materializedViewColumnTypeEqual(a, b *schema.ColumnType) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Null == b.Null && reflect.DeepEqual(a.Type, b.Type)
 }
 
 func materializedViewIndexEqual(a, b *schema.Index) bool {
@@ -193,6 +240,10 @@ func materializedViewIndexPartEqual(a, b *schema.IndexPart) bool {
 }
 
 func (s *state) addMaterializedView(src schema.Change, m *MaterializedView) error {
+	var o MaterializedViewOptions
+	if sqlx.Has(m.Attrs, &o) && o.AccessMethod != "" && s.version != 0 && s.version < 12_00_00 {
+		return fmt.Errorf("materialized view %q uses an access method, which requires PostgreSQL 12 or later", m.Name)
+	}
 	create, drop := s.createDropMaterializedView(m)
 	s.append(&migrate.Change{
 		Cmd:     create,
@@ -222,11 +273,8 @@ func (s *state) dropMaterializedView(src schema.Change, m *MaterializedView) err
 }
 
 func (s *state) modifyMaterializedView(src schema.Change, from, to *MaterializedView) error {
-	if materializedViewRecreate(from, to) {
-		if err := s.dropMaterializedView(src, from); err != nil {
-			return err
-		}
-		return s.addMaterializedView(src, to)
+	if materializedViewRecreate(from, to, s.accessMethod) {
+		return fmt.Errorf("materialized view replacement was not expanded before planning")
 	}
 	t := to.table()
 	for _, c := range materializedViewIndexChanges(from, to) {
@@ -256,7 +304,31 @@ func (s *state) createDropMaterializedView(m *MaterializedView) (string, string)
 }
 
 func (s *state) createMaterializedView(cmd string, m *MaterializedView) string {
-	return s.Build(cmd).P(s.materializedViewIdent(m)).P("AS").P(sqlx.TrimViewExtra(m.Def)).String()
+	b := s.Build(cmd).P(s.materializedViewIdent(m))
+	var o MaterializedViewOptions
+	if sqlx.Has(m.Attrs, &o) {
+		if o.AccessMethod != "" {
+			b.P("USING").Ident(o.AccessMethod)
+		}
+		if len(o.StorageParams) > 0 {
+			b.P("WITH").Wrap(func(b *sqlx.Builder) {
+				for i, p := range o.StorageParams {
+					if i > 0 {
+						b.Comma()
+					}
+					b.P(p)
+				}
+			})
+		}
+		if o.Tablespace != "" {
+			b.P("TABLESPACE").Ident(o.Tablespace)
+		}
+	}
+	b.P("AS").P(sqlx.TrimViewExtra(m.Def))
+	if o.Unpopulated {
+		b.P("WITH NO DATA")
+	}
+	return b.String()
 }
 
 func (s *state) createMaterializedViewStmts(m *MaterializedView) ([]string, error) {

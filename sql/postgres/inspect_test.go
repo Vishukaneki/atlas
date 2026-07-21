@@ -28,6 +28,7 @@ var (
 	queryMatViews     = sqltest.Escape(fmt.Sprintf(materializedViewsQuery, "$1"))
 	queryViewDeps     = sqltest.Escape(fmt.Sprintf(viewDepsQuery, "$1"))
 	queryViewColumns  = sqltest.Escape(fmt.Sprintf(columnsQuery, "$2, $3"))
+	queryMatViewCols  = sqltest.Escape(fmt.Sprintf(materializedViewColumnsQuery, "$2"))
 	queryFunctions    = sqltest.Escape(fmt.Sprintf(functionsQuery, "$1"))
 	queryFunctionDeps = sqltest.Escape(fmt.Sprintf(functionDepsQuery, "$1"))
 	querySequences    = sqltest.Escape(fmt.Sprintf(sequencesQuery, "$1"))
@@ -51,11 +52,11 @@ func TestDriver_InspectTable(t *testing.T) {
 				m.ExpectQuery(sqltest.Escape(fmt.Sprintf(enumsQuery, "$1"))).
 					WithArgs("public").
 					WillReturnRows(sqltest.Rows(`
- schema_name | enum_id | type    | enum_value
--------------+---------+---------+------------
- public      |   16774 |  state  | on
- public      |   16774 |  state  | off
- public      |   16775 |  status | unknown
+ schema_name | enum_id | type    | comment    | enum_value
+-------------+---------+---------+------------+------------
+ public      |   16774 |  state  | lifecycle  | on
+ public      |   16774 |  state  | lifecycle  | off
+ public      |   16775 |  status |            | unknown
 `))
 				m.noDomains()
 				m.tableExists("public", "users", true)
@@ -116,7 +117,7 @@ func TestDriver_InspectTable(t *testing.T) {
 			expect: func(require *require.Assertions, t *schema.Table, err error) {
 				require.NoError(err)
 				require.Equal("users", t.Name)
-				stateE := &schema.EnumType{T: "state", Values: []string{"on", "off"}, Schema: t.Schema}
+				stateE := &schema.EnumType{T: "state", Values: []string{"on", "off"}, Schema: t.Schema, Attrs: []schema.Attr{&schema.Comment{Text: "lifecycle"}}}
 				statusE := &schema.EnumType{T: "status", Values: []string{"unknown"}, Schema: t.Schema}
 				expected := []*schema.Column{
 					{Name: "id", Type: &schema.ColumnType{Raw: "bigint", Type: &schema.IntegerType{T: "bigint"}}, Attrs: []schema.Attr{&Identity{Generation: "BY DEFAULT", Sequence: &Sequence{Start: 100, Increment: 1, Last: 1}}}},
@@ -265,13 +266,13 @@ users      | uid         | integer             | int       | NO          |      
 				m.ExpectQuery(queryFKs).
 					WithArgs("public", "users").
 					WillReturnRows(sqltest.Rows(`
-constraint_name | table_name | column_name | table_schema | referenced_table_name | referenced_column_name | referenced_schema_name | confupdtype | condeltype
------------------+------------+-------------+--------------+-----------------------+------------------------+------------------------+-------------+-------------
-multi_column    | users      | id          | public       | t1                    | gid                    | public                 | a            | c
-multi_column    | users      | id          | public       | t1                    | xid                    | public                 | a            | c
-multi_column    | users      | oid         | public       | t1                    | gid                    | public                 | a            | c
-multi_column    | users      | oid         | public       | t1                    | xid                    | public                 | a            | c
-self_reference  | users      | uid         | public       | users                 | id                     | public                 | a            | c
+constraint_name | table_name | column_name | table_schema | referenced_table_name | referenced_column_name | referenced_schema_name | confupdtype | condeltype | convalidated
+----------------+------------+-------------+--------------+-----------------------+------------------------+------------------------+-------------+-------------+-------------
+multi_column    | users      | id          | public       | t1                    | gid                    | public                 | a           | c           | true
+multi_column    | users      | id          | public       | t1                    | xid                    | public                 | a           | c           | true
+multi_column    | users      | oid         | public       | t1                    | gid                    | public                 | a           | c           | true
+multi_column    | users      | oid         | public       | t1                    | xid                    | public                 | a           | c           | true
+self_reference  | users      | uid         | public       | users                 | id                     | public                 | a           | c           | false
 `))
 				m.noChecks()
 			},
@@ -281,7 +282,7 @@ self_reference  | users      | uid         | public       | users               
 				require.Equal("public", t.Schema.Name)
 				fks := []*schema.ForeignKey{
 					{Symbol: "multi_column", Table: t, OnUpdate: schema.NoAction, OnDelete: schema.Cascade, RefTable: &schema.Table{Name: "t1", Schema: t.Schema}, RefColumns: []*schema.Column{{Name: "gid"}, {Name: "xid"}}},
-					{Symbol: "self_reference", Table: t, OnUpdate: schema.NoAction, OnDelete: schema.Cascade, RefTable: t},
+					{Symbol: "self_reference", Table: t, OnUpdate: schema.NoAction, OnDelete: schema.Cascade, RefTable: t, Attrs: []schema.Attr{&NotValid{}}},
 				}
 				columns := []*schema.Column{
 					{Name: "id", Type: &schema.ColumnType{Raw: "integer", Type: &schema.IntegerType{T: "integer"}}, ForeignKeys: fks[0:1]},
@@ -315,16 +316,17 @@ users      | c3         | integer   | int4      | NO          |                |
 				m.ExpectQuery(queryChecks).
 					WithArgs("public", "users").
 					WillReturnRows(sqltest.Rows(`
-table_name   | constraint_name    |       expression        | column_name | column_indexes | no_inherit
--------------+--------------------+-------------------------+-------------+----------------+----------------
-users        | boring             | (c1 > 1)                | c1          | {1}            | t
-users        | users_c2_check     | (c2 > 0)                | c2          | {2}            | f
-users        | users_c2_check1    | (c2 > 0)                | c2          | {2}            | f
-users        | users_check        | ((c2 + c1) > 2)         | c2          | {2,1}          | f
-users        | users_check        | ((c2 + c1) > 2)         | c1          | {2,1}          | f
-users        | users_check1       | (((c2 + c1) + c3) > 10) | c2          | {2,1,3}        | f
-users        | users_check1       | (((c2 + c1) + c3) > 10) | c1          | {2,1,3}        | f
-users        | users_check1       | (((c2 + c1) + c3) > 10) | c3          | {2,1,3}        | f
+table_name   | constraint_name    |       expression        | column_name | column_indexes | no_inherit | validated
+-------------+--------------------+-------------------------+-------------+----------------+------------+----------
+users        | always_true        | true                    | NULL        | {}             | f          | true
+users        | boring             | (c1 > 1)                | c1          | {1}            | t          | false
+users        | users_c2_check     | (c2 > 0)                | c2          | {2}            | f          | true
+users        | users_c2_check1    | (c2 > 0)                | c2          | {2}            | f          | true
+users        | users_check        | ((c2 + c1) > 2)         | c2          | {2,1}          | f          | true
+users        | users_check        | ((c2 + c1) > 2)         | c1          | {2,1}          | f          | true
+users        | users_check1       | (((c2 + c1) + c3) > 10) | c2          | {2,1,3}        | f          | true
+users        | users_check1       | (((c2 + c1) + c3) > 10) | c1          | {2,1,3}        | f          | true
+users        | users_check1       | (((c2 + c1) + c3) > 10) | c3          | {2,1,3}        | f          | true
 `))
 			},
 			expect: func(require *require.Assertions, t *schema.Table, err error) {
@@ -332,16 +334,17 @@ users        | users_check1       | (((c2 + c1) + c3) > 10) | c3          | {2,1
 				require.Equal("users", t.Name)
 				require.Equal("public", t.Schema.Name)
 				checks := []schema.Attr{
-					&schema.Check{Name: "boring", Expr: "(c1 > 1)", Attrs: []schema.Attr{&CheckColumns{Columns: []string{"c1"}}, &NoInherit{}}},
+					&schema.Check{Name: "always_true", Expr: "true", Attrs: []schema.Attr{&CheckColumns{}}},
+					&schema.Check{Name: "boring", Expr: "(c1 > 1)", Attrs: []schema.Attr{&CheckColumns{Columns: []string{"c1"}}, &NoInherit{}, &NotValid{}}},
 					&schema.Check{Name: "users_c2_check", Expr: "(c2 > 0)", Attrs: []schema.Attr{&CheckColumns{Columns: []string{"c2"}}}},
 					&schema.Check{Name: "users_c2_check1", Expr: "(c2 > 0)", Attrs: []schema.Attr{&CheckColumns{Columns: []string{"c2"}}}},
 					&schema.Check{Name: "users_check", Expr: "((c2 + c1) > 2)", Attrs: []schema.Attr{&CheckColumns{Columns: []string{"c2", "c1"}}}},
 					&schema.Check{Name: "users_check1", Expr: "(((c2 + c1) + c3) > 10)", Attrs: []schema.Attr{&CheckColumns{Columns: []string{"c2", "c1", "c3"}}}},
 				}
 				require.EqualValues([]*schema.Column{
-					{Name: "c1", Type: &schema.ColumnType{Raw: "integer", Type: &schema.IntegerType{T: "integer"}}, Attrs: []schema.Attr{checks[0], checks[3], checks[4]}},
-					{Name: "c2", Type: &schema.ColumnType{Raw: "integer", Type: &schema.IntegerType{T: "integer"}}, Attrs: []schema.Attr{checks[1], checks[2], checks[3], checks[4]}},
-					{Name: "c3", Type: &schema.ColumnType{Raw: "integer", Type: &schema.IntegerType{T: "integer"}}, Attrs: []schema.Attr{checks[4]}},
+					{Name: "c1", Type: &schema.ColumnType{Raw: "integer", Type: &schema.IntegerType{T: "integer"}}, Attrs: []schema.Attr{checks[1], checks[4], checks[5]}},
+					{Name: "c2", Type: &schema.ColumnType{Raw: "integer", Type: &schema.IntegerType{T: "integer"}}, Attrs: []schema.Attr{checks[2], checks[3], checks[4], checks[5]}},
+					{Name: "c3", Type: &schema.ColumnType{Raw: "integer", Type: &schema.IntegerType{T: "integer"}}, Attrs: []schema.Attr{checks[5]}},
 				}, t.Columns)
 				require.EqualValues(checks, t.Attrs)
 			},
@@ -413,9 +416,9 @@ logs3      | c5         | integer   | integer   | NO          |                |
 	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(indexesAbove15, "$2, $3, $4"))).
 		WillReturnRows(sqlmock.NewRows([]string{"table_name", "index_name", "column_name", "primary", "unique", "constraint_type", "predicate", "expression", "options", "indnullsnotdistinct"}))
 	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(fksQuery, "$2, $3, $4"))).
-		WillReturnRows(sqlmock.NewRows([]string{"constraint_name", "table_name", "column_name", "referenced_table_name", "referenced_column_name", "referenced_table_schema", "update_rule", "delete_rule"}))
+		WillReturnRows(sqlmock.NewRows([]string{"constraint_name", "table_name", "column_name", "table_schema", "referenced_table_name", "referenced_column_name", "referenced_table_schema", "update_rule", "delete_rule", "validated"}))
 	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(checksQuery, "$2, $3, $4"))).
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "constraint_name", "expression", "column_name", "column_indexes"}))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "constraint_name", "expression", "column_name", "column_indexes", "no_inherit", "validated"}))
 	s, err := drv.InspectSchema(context.Background(), "", &schema.InspectOptions{
 		Mode: schema.InspectSchemas | schema.InspectTables | schema.InspectTypes,
 	})
@@ -573,7 +576,7 @@ func TestDriver_InspectViews(t *testing.T) {
 `))
 	m.ExpectQuery(queryMatViews).
 		WithArgs("public").
-		WillReturnRows(sqlmock.NewRows([]string{"view_schema", "view_name", "view_definition", "comment"}))
+		WillReturnRows(sqlmock.NewRows([]string{"view_schema", "view_name", "view_definition", "comment", "populated", "access_method", "tablespace", "options"}))
 	m.ExpectQuery(queryViewColumns).
 		WithArgs("public", "active_users", "user_names").
 		WillReturnRows(sqltest.Rows(`
@@ -626,16 +629,16 @@ func TestDriver_InspectMaterializedViews(t *testing.T) {
 	m.ExpectQuery(queryMatViews).
 		WithArgs("public").
 		WillReturnRows(sqltest.Rows(`
- view_schema | view_name | view_definition                       | comment
--------------+-----------+---------------------------------------+----------------
- public      | active_mv | SELECT id FROM users WHERE active     | active snapshot
+ view_schema | view_name | view_definition                   | comment         | populated | access_method | tablespace | options
+-------------+-----------+-----------------------------------+-----------------+-----------+---------------+------------+------------------
+ public      | active_mv | SELECT id FROM users WHERE active | active snapshot | false     | customam      | fastspace  | {fillfactor=80}
 `))
-	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(columnsQuery, "$2"))).
+	m.ExpectQuery(queryMatViewCols).
 		WithArgs("public", "active_mv").
 		WillReturnRows(sqltest.Rows(`
- table_name | column_name | data_type | format_type | is_nullable | column_default | character_maximum_length | numeric_precision | datetime_precision | numeric_scale | interval_type | character_set_name | collation_name | is_identity | identity_start | identity_increment | identity_last | identity_generation | generation_expression | comment | typtype | typelem | oid | attnum
-------------+-------------+-----------+-------------+-------------+----------------+--------------------------+-------------------+--------------------+---------------+---------------+--------------------+----------------+-------------+----------------+--------------------+---------------+---------------------+-----------------------+---------+---------+---------+-----+-------
- active_mv  | id          | integer   | int4        | NO          |                |                          |                32 |                    |             0 |               |                    |                | NO          |                |                    |               |                     |                       |         | b       |         |  23 |      1
+ table_name | column_name | format_type | is_nullable | comment
+------------+-------------+-------------+-------------+--------
+ active_mv  | id          | integer     | true        | nil
 `))
 	m.ExpectQuery(queryIndexes).
 		WithArgs("public", "active_mv").
@@ -652,7 +655,10 @@ func TestDriver_InspectMaterializedViews(t *testing.T) {
 	mv := s.Objects[0].(*MaterializedView)
 	require.Equal(t, "active_mv", mv.Name)
 	require.Equal(t, "SELECT id FROM users WHERE active", mv.Def)
-	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "active snapshot"}}, mv.Attrs)
+	require.EqualValues(t, []schema.Attr{
+		&schema.Comment{Text: "active snapshot"},
+		&MaterializedViewOptions{Unpopulated: true, AccessMethod: "customam", Tablespace: "fastspace", StorageParams: []string{"fillfactor=80"}},
+	}, mv.Attrs)
 	require.Len(t, mv.Columns, 1)
 	require.Equal(t, "id", mv.Columns[0].Name)
 	require.Len(t, mv.Indexes, 1)
@@ -709,6 +715,65 @@ func TestDriver_InspectFuncs(t *testing.T) {
 	}(), s)
 }
 
+func TestInspectFunctionSQLBodyUnsupported(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	mk := mock{m}
+	mk.version("140000")
+	drv, err := Open(db)
+	require.NoError(t, err)
+	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(functionsQuery14, "$1"))).WithArgs("public").WillReturnRows(
+		sqlmock.NewRows([]string{"schema", "name", "args", "returns", "lang", "body", "sql_body", "volatility", "security", "strict", "cost", "rows", "retset", "parallel", "config", "comment"}).
+			AddRow("public", "answer", "", "integer", "sql", "", true, "VOLATILE", false, false, 100.0, 0.0, false, "UNSAFE", nil, nil),
+	)
+	err = (&inspect{conn: drv.(*Driver).conn}).functions(context.Background(), schema.NewRealm(schema.New("public")))
+	require.EqualError(t, err, `postgres: inspecting SQL-standard body for function "answer" is not supported`)
+}
+
+func TestFunctionsQueryVersion(t *testing.T) {
+	for _, tt := range []struct {
+		version int
+		query   string
+		sqlBody bool
+	}{
+		{10_00_00, functionsQuery10, false},
+		{11_00_00, functionsQuery, false},
+		{14_00_00, functionsQuery14, true},
+	} {
+		query, sqlBody := (&inspect{conn: &conn{version: tt.version}}).functionsQuery()
+		require.Equal(t, tt.query, query)
+		require.Equal(t, tt.sqlBody, sqlBody)
+	}
+}
+
+func TestFunctionDepsQueryVersion(t *testing.T) {
+	for _, tt := range []struct {
+		version int
+		query   string
+	}{
+		{10_00_00, functionDepsQuery10},
+		{11_00_00, functionDepsQuery},
+	} {
+		require.Equal(t, tt.query, (&inspect{conn: &conn{version: tt.version}}).functionDepsQuery())
+	}
+}
+
+func TestInspectVirtualGeneratedColumns(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	s := schema.New("public")
+	c := schema.NewIntColumn("total", "int").SetGeneratedExpr(&schema.GeneratedExpr{Expr: "price * quantity"})
+	s.AddTables(schema.NewTable("orders").AddColumns(c))
+	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(virtualGeneratedColumnsQuery, "$2"))).
+		WithArgs("public", "orders").
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name"}).AddRow("orders", "total"))
+	require.NoError(t, (&inspect{conn: &conn{ExecQuerier: db, version: 18_00_00}}).virtualGeneratedColumns(context.Background(), s))
+	var x schema.GeneratedExpr
+	require.True(t, sqlx.Has(c.Attrs, &x))
+	require.Equal(t, "VIRTUAL", x.Type)
+	require.NoError(t, m.ExpectationsWereMet())
+}
+
 func TestDriver_InspectDomains(t *testing.T) {
 	db, m, err := sqlmock.New()
 	require.NoError(t, err)
@@ -727,9 +792,9 @@ func TestDriver_InspectDomains(t *testing.T) {
 	m.ExpectQuery(queryDomains).
 		WithArgs("public").
 		WillReturnRows(sqltest.Rows(`
- schema_name | domain_name | base_type | not_null | default_expr | comment      | check_name  | check_expr
--------------+-------------+-----------+----------+--------------+--------------+-------------+-------------------
- public      | email       | text      | true     | 'unknown'    | email domain | email_check | (VALUE ~~ '%@%'::text)
+ schema_name | domain_name | base_type | not_null | default_expr | comment      | collation | check_name  | check_expr
+-------------+-------------+-----------+----------+--------------+--------------+-----------+-------------+-------------------
+ public      | email       | text      | true     | 'unknown'    | email domain | custom_ci | email_check | (VALUE ~~ '%@%'::text)
 `))
 	s, err := drv.InspectSchema(context.Background(), "public", &schema.InspectOptions{
 		Mode: schema.InspectSchemas | schema.InspectTypes,
@@ -744,7 +809,7 @@ func TestDriver_InspectDomains(t *testing.T) {
 			Null:    false,
 			Default: &schema.RawExpr{X: "'unknown'"},
 			Checks:  []*schema.Check{{Name: "email_check", Expr: "(VALUE ~~ '%@%'::text)"}},
-			Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}},
+			Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}, &schema.Collation{V: "custom_ci"}},
 		}))
 		return r.Schemas[0]
 	}(), s)
@@ -1010,7 +1075,7 @@ func TestInspectMode_InspectRealm(t *testing.T) {
 	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(enumsQuery, "$1, $2"))).
 		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "enum_name", "comment", "enum_type", "enum_value"}))
 	m.ExpectQuery(sqltest.Escape(fmt.Sprintf(domainsQuery, "$1, $2"))).
-		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "domain_name", "base_type", "not_null", "default_expr", "comment", "check_name", "check_expr"}))
+		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "domain_name", "base_type", "not_null", "default_expr", "comment", "collation", "check_name", "check_expr"}))
 	realm, err := drv.InspectRealm(context.Background(), &schema.InspectRealmOption{Mode: schema.InspectSchemas})
 	require.NoError(t, err)
 	require.EqualValues(t, func() *schema.Realm {
@@ -1073,12 +1138,12 @@ func (m mock) noIndexes() {
 
 func (m mock) noFKs() {
 	m.ExpectQuery(queryFKs).
-		WillReturnRows(sqlmock.NewRows([]string{"constraint_name", "table_name", "column_name", "referenced_table_name", "referenced_column_name", "referenced_table_schema", "update_rule", "delete_rule"}))
+		WillReturnRows(sqlmock.NewRows([]string{"constraint_name", "table_name", "column_name", "table_schema", "referenced_table_name", "referenced_column_name", "referenced_table_schema", "update_rule", "delete_rule", "validated"}))
 }
 
 func (m mock) noChecks() {
 	m.ExpectQuery(queryChecks).
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "constraint_name", "expression", "column_name", "column_indexes"}))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "constraint_name", "expression", "column_name", "column_indexes", "no_inherit", "validated"}))
 }
 
 func (m mock) noEnums() {
@@ -1088,5 +1153,5 @@ func (m mock) noEnums() {
 
 func (m mock) noDomains() {
 	m.ExpectQuery(queryDomains).
-		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "domain_name", "base_type", "not_null", "default_expr", "comment", "check_name", "check_expr"}))
+		WillReturnRows(sqlmock.NewRows([]string{"schema_name", "domain_name", "base_type", "not_null", "default_expr", "comment", "collation", "check_name", "check_expr"}))
 }

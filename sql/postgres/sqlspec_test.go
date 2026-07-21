@@ -103,13 +103,14 @@ table "accounts" {
 enum "account_type" {
 	schema = schema.schema
 	values = ["private", "business"]
+	comment = "account classification"
 }
 `
 	var s schema.Schema
 	err := EvalHCLBytes([]byte(f), &s, nil)
 	require.NoError(t, err)
 	exp := schema.New("schema")
-	exp.AddObjects(&schema.EnumType{T: "account_type", Values: []string{"private", "business"}, Schema: exp})
+	exp.AddObjects(&schema.EnumType{T: "account_type", Values: []string{"private", "business"}, Schema: exp, Attrs: []schema.Attr{&schema.Comment{Text: "account classification"}}})
 	exp.Tables = []*schema.Table{
 		{
 			Name:   "table",
@@ -275,11 +276,13 @@ enum "account_type" {
 			{SeqNo: 0, C: exp.Tables[1].Columns[0]},
 		},
 	}
+	exp.Tables[1].Columns[1].Type.Type = exp.Objects[0].(*schema.EnumType)
 	exp.Tables[0].Columns[0].AddIndexes(exp.Tables[0].PrimaryKey)
 	exp.Tables[0].Columns[0].AddIndexes(exp.Tables[0].Indexes...)
 	exp.Tables[0].Columns[1].AddIndexes(exp.Tables[0].Indexes...)
 	exp.Tables[1].Columns[0].AddIndexes(exp.Tables[1].PrimaryKey)
 	exp.Realm = schema.NewRealm(exp)
+	require.EqualValues(t, exp.Objects[0], s.Objects[0])
 	require.EqualValues(t, exp, &s)
 }
 
@@ -403,6 +406,10 @@ materialized_view "active_mv" {
   schema     = schema.public
   as         = "SELECT id FROM users WHERE active"
   comment    = "active snapshot"
+  unpopulated = true
+  access_method = "heap"
+  tablespace = "fastspace"
+  storage_params = ["fillfactor=80"]
   depends_on = [table.users]
   column "id" {
     type = int
@@ -417,7 +424,10 @@ materialized_view "active_mv" {
 	mv := s.Objects[0].(*MaterializedView)
 	require.Equal(t, "active_mv", mv.Name)
 	require.Equal(t, "SELECT id FROM users WHERE active", mv.Def)
-	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "active snapshot"}}, mv.Attrs)
+	require.EqualValues(t, []schema.Attr{
+		&MaterializedViewOptions{Unpopulated: true, AccessMethod: "heap", Tablespace: "fastspace", StorageParams: []string{"fillfactor=80"}},
+		&schema.Comment{Text: "active snapshot"},
+	}, mv.Attrs)
 	require.Len(t, mv.Columns, 1)
 	require.Len(t, mv.Indexes, 1)
 	require.Same(t, mv.Columns[0], mv.Indexes[0].Parts[0].C)
@@ -433,6 +443,7 @@ func TestMarshalSpec_MaterializedView(t *testing.T) {
 		AddColumns(id).
 		AddIndexes(&schema.Index{Name: "active_mv_id_idx", Parts: []*schema.IndexPart{{C: id}}}).
 		AddDeps(users)
+	mv.Attrs = append(mv.Attrs, &MaterializedViewOptions{Unpopulated: true, AccessMethod: "heap", Tablespace: "fastspace", StorageParams: []string{"fillfactor=80"}})
 	s := schema.New("public").AddTables(users).AddObjects(mv)
 	mv.SetSchema(s)
 
@@ -446,10 +457,14 @@ func TestMarshalSpec_MaterializedView(t *testing.T) {
   }
 }
 materialized_view "active_mv" {
-  schema     = schema.public
-  as         = "SELECT id FROM users WHERE active"
-  comment    = "active snapshot"
-  depends_on = [table.users]
+  schema         = schema.public
+  as             = "SELECT id FROM users WHERE active"
+  unpopulated    = true
+  access_method  = "heap"
+  tablespace     = "fastspace"
+  storage_params = ["fillfactor=80"]
+  comment        = "active snapshot"
+  depends_on     = [table.users]
   column "id" {
     null = false
     type = int
@@ -488,6 +503,7 @@ trigger "touch" {
   execute  = function.touch_user
   args     = ["updated_at"]
   when     = "OLD.updated_at IS DISTINCT FROM NEW.updated_at"
+  enabled  = "replica"
   comment  = "touch timestamp"
 }
 `
@@ -503,8 +519,9 @@ trigger "touch" {
 	require.Equal(t, []string{"updated_at"}, tr.Args)
 	require.Equal(t, "OLD.updated_at IS DISTINCT FROM NEW.updated_at", tr.When)
 	require.Same(t, s.Objects[0], tr.Func)
-	require.Len(t, tr.Attrs, 1)
-	require.Equal(t, "touch timestamp", tr.Attrs[0].(*schema.Comment).Text)
+	require.Len(t, tr.Attrs, 2)
+	require.Equal(t, "R", tr.Attrs[0].(*TriggerEnabled).V)
+	require.Equal(t, "touch timestamp", tr.Attrs[1].(*schema.Comment).Text)
 }
 
 func TestMarshalSpec_Trigger(t *testing.T) {
@@ -520,7 +537,7 @@ func TestMarshalSpec_Trigger(t *testing.T) {
 		Func:       fn,
 		Args:       []string{"updated_at"},
 		When:       "OLD.updated_at IS DISTINCT FROM NEW.updated_at",
-		Attrs:      []schema.Attr{&schema.Comment{Text: "touch timestamp"}},
+		Attrs:      []schema.Attr{&schema.Comment{Text: "touch timestamp"}, &TriggerEnabled{V: "R"}},
 	})
 	buf, err := MarshalHCL(s)
 	require.NoError(t, err)
@@ -528,6 +545,7 @@ func TestMarshalSpec_Trigger(t *testing.T) {
 	require.Contains(t, string(buf), `on      = table.users`)
 	require.Contains(t, string(buf), `execute = function.touch_user`)
 	require.Contains(t, string(buf), `args    = ["updated_at"]`)
+	require.Contains(t, string(buf), `enabled = "replica"`)
 }
 
 func TestUnmarshalSpec_Function(t *testing.T) {
@@ -687,6 +705,7 @@ domain "email" {
   null    = false
   default = "'unknown'"
   comment = "email domain"
+  collate = "custom_ci"
   check "email_check" {
     expr = "VALUE LIKE '%@%'"
   }
@@ -704,7 +723,7 @@ domain "tag" {
 	require.False(t, d.Null)
 	require.EqualValues(t, &schema.RawExpr{X: "'unknown'"}, d.Default)
 	require.EqualValues(t, []*schema.Check{{Name: "email_check", Expr: "VALUE LIKE '%@%'"}}, d.Checks)
-	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "email domain"}}, d.Attrs)
+	require.EqualValues(t, []schema.Attr{&schema.Comment{Text: "email domain"}, &schema.Collation{V: "custom_ci"}}, d.Attrs)
 	require.True(t, s.Objects[1].(*DomainType).Null)
 }
 
@@ -717,7 +736,7 @@ func TestMarshalSpec_Domain(t *testing.T) {
 		Null:    false,
 		Default: &schema.RawExpr{X: "'unknown'"},
 		Checks:  []*schema.Check{{Name: "email_check", Expr: "VALUE LIKE '%@%'"}},
-		Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}},
+		Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}, &schema.Collation{V: "custom_ci"}},
 	})
 
 	buf, err := MarshalHCL(s)
@@ -728,6 +747,7 @@ func TestMarshalSpec_Domain(t *testing.T) {
   null    = false
   default = "'unknown'"
   comment = "email domain"
+  collate = "custom_ci"
   check "email_check" {
     expr = "VALUE LIKE '%@%'"
   }
@@ -827,6 +847,7 @@ table "t" {
 		type = BRIN
 		columns = [column.c]
 		page_per_range = 2
+		auto_summarize = true
 	}
 }
 `
@@ -835,7 +856,45 @@ table "t" {
 	require.NoError(t, err)
 	idx := s.Tables[0].Indexes[0]
 	require.Equal(t, IndexTypeBRIN, idx.Attrs[0].(*IndexType).T)
-	require.EqualValues(t, 2, idx.Attrs[1].(*IndexStorageParams).PagesPerRange)
+	require.EqualValues(t, &IndexStorageParams{PagesPerRange: 2, AutoSummarize: true}, idx.Attrs[1])
+}
+
+func TestSpecNotValidConstraints(t *testing.T) {
+	const hcl = `
+schema "public" {}
+table "parents" {
+  schema = schema.public
+  column "id" { type = int }
+}
+table "children" {
+  schema = schema.public
+  column "parent_id" { type = int }
+  foreign_key "parent_fk" {
+    columns     = [column.parent_id]
+    ref_columns = [table.parents.column.id]
+    not_valid   = true
+  }
+  check "positive_parent" {
+    expr      = "parent_id > 0"
+    not_valid = true
+  }
+}`
+	var s schema.Schema
+	require.NoError(t, EvalHCLBytes([]byte(hcl), &s, nil))
+	children, ok := s.Table("children")
+	require.True(t, ok)
+	require.True(t, sqlx.Has(children.ForeignKeys[0].Attrs, &NotValid{}))
+	var check *schema.Check
+	for _, attr := range children.Attrs {
+		if c, ok := attr.(*schema.Check); ok {
+			check = c
+		}
+	}
+	require.NotNil(t, check)
+	require.True(t, sqlx.Has(check.Attrs, &NotValid{}))
+	buf, err := MarshalHCL(&s)
+	require.NoError(t, err)
+	require.Contains(t, string(buf), "not_valid = true")
 }
 
 func TestUnmarshalSpec_IndexOpClass(t *testing.T) {
@@ -1282,7 +1341,7 @@ func TestMarshalSpec_BRINIndex(t *testing.T) {
 			},
 			Attrs: []schema.Attr{
 				&IndexType{T: IndexTypeBRIN},
-				&IndexStorageParams{PagesPerRange: 2},
+				&IndexStorageParams{PagesPerRange: 2, AutoSummarize: true},
 			},
 		},
 	}
@@ -1299,6 +1358,7 @@ func TestMarshalSpec_BRINIndex(t *testing.T) {
     columns        = [column.id]
     type           = BRIN
     page_per_range = 2
+    auto_summarize = true
   }
 }
 schema "test" {
@@ -1660,6 +1720,8 @@ func TestMarshalSpec_GeneratedColumn(t *testing.T) {
 						SetGeneratedExpr(&schema.GeneratedExpr{Expr: "c1 * 2"}),
 					schema.NewIntColumn("c2", "int").
 						SetGeneratedExpr(&schema.GeneratedExpr{Expr: "c3 * c4", Type: "STORED"}),
+					schema.NewIntColumn("c3", "int").
+						SetGeneratedExpr(&schema.GeneratedExpr{Expr: "c1 + c2", Type: "VIRTUAL"}),
 				),
 		)
 	buf, err := MarshalHCL(s)
@@ -1682,11 +1744,26 @@ func TestMarshalSpec_GeneratedColumn(t *testing.T) {
       type = STORED
     }
   }
+  column "c3" {
+    null = false
+    type = int
+    as {
+      expr = "c1 + c2"
+      type = VIRTUAL
+    }
+  }
 }
 schema "test" {
 }
 `
 	require.EqualValues(t, expected, string(buf))
+}
+
+func TestMarshalUnsupportedSchemaObject(t *testing.T) {
+	s := schema.New("public")
+	s.AddObjects(&CompositeType{T: "address", Schema: s})
+	_, err := MarshalHCL(s)
+	require.ErrorContains(t, err, "postgres: marshaling schema object of type *postgres.CompositeType is not supported")
 }
 
 func TestUnmarshalSpec_GeneratedColumns(t *testing.T) {
@@ -1713,6 +1790,13 @@ table "users" {
 			type = STORED
 		}
 	}
+	column "c4" {
+		type = int
+		as {
+			expr = "4"
+			type = VIRTUAL
+		}
+	}
 }
 `
 	)
@@ -1725,6 +1809,7 @@ table "users" {
 					schema.NewIntColumn("c1", "int").SetGeneratedExpr(&schema.GeneratedExpr{Expr: "1", Type: "STORED"}),
 					schema.NewIntColumn("c2", "int").SetGeneratedExpr(&schema.GeneratedExpr{Expr: "2", Type: "STORED"}),
 					schema.NewIntColumn("c3", "int").SetGeneratedExpr(&schema.GeneratedExpr{Expr: "3", Type: "STORED"}),
+					schema.NewIntColumn("c4", "int").SetGeneratedExpr(&schema.GeneratedExpr{Expr: "4", Type: "VIRTUAL"}),
 				),
 		)
 	expected.SetRealm(schema.NewRealm(expected))
@@ -1739,6 +1824,7 @@ func TestMarshalSpec_Enum(t *testing.T) {
 	typeE := &schema.EnumType{
 		T:      "account_type",
 		Values: []string{"private", "business"},
+		Attrs:  []schema.Attr{&schema.Comment{Text: "account classification"}},
 	}
 	s := schema.New("test").
 		AddObjects(
@@ -1784,8 +1870,9 @@ table "table2" {
   }
 }
 enum "account_type" {
-  schema = schema.test
-  values = ["private", "business"]
+  schema  = schema.test
+  values  = ["private", "business"]
+  comment = "account classification"
 }
 enum "state" {
   schema = schema.test
@@ -1795,6 +1882,25 @@ schema "test" {
 }
 `
 	require.EqualValues(t, expected, string(buf))
+}
+
+func TestUnmarshalSpec_QualifiedEnumArray(t *testing.T) {
+	var s schema.Schema
+	require.NoError(t, EvalHCLBytes([]byte(`
+schema "public" {}
+enum "status" {
+  schema = schema.public
+  values = ["active", "inactive"]
+}
+table "users" {
+  schema = schema.public
+  column "statuses" {
+    type = sql("public.status[]")
+  }
+}
+`), &s, nil))
+	e := s.Objects[0].(*schema.EnumType)
+	require.Same(t, e, s.Tables[0].Columns[0].Type.Type.(*ArrayType).Type)
 }
 
 func TestMarshalSpec_TimePrecision(t *testing.T) {

@@ -1851,7 +1851,7 @@ func TestPlanChanges(t *testing.T) {
 			db, mk, err := sqlmock.New()
 			require.NoError(t, err)
 			m := mock{mk}
-			m.version("130000")
+			m.version("150000")
 			if tt.mock != nil {
 				tt.mock(m)
 			}
@@ -1915,6 +1915,9 @@ func TestPlanMaterializedViews(t *testing.T) {
 		SetComment("active snapshot").
 		AddColumns(id).
 		AddIndexes(&schema.Index{Name: "active_mv_id_idx", Parts: []*schema.IndexPart{{C: id}}})
+	add.Attrs = append(add.Attrs, &MaterializedViewOptions{
+		Unpopulated: true, AccessMethod: "heap", Tablespace: "fastspace", StorageParams: []string{"fillfactor=80"},
+	})
 	from := NewMaterializedView("search_mv", "SELECT id FROM users").SetSchema(s).AddColumns(schema.NewIntColumn("id", "int"))
 	toID := schema.NewIntColumn("id", "int")
 	to := NewMaterializedView("search_mv", "SELECT id FROM users").
@@ -1933,7 +1936,7 @@ func TestPlanMaterializedViews(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, plan.Changes, 5)
-	require.Equal(t, `CREATE MATERIALIZED VIEW "public"."active_mv" AS SELECT id FROM users WHERE active`, plan.Changes[0].Cmd)
+	require.Equal(t, `CREATE MATERIALIZED VIEW "public"."active_mv" USING "heap" WITH (fillfactor=80) TABLESPACE "fastspace" AS SELECT id FROM users WHERE active WITH NO DATA`, plan.Changes[0].Cmd)
 	require.Equal(t, `DROP MATERIALIZED VIEW "public"."active_mv"`, plan.Changes[0].Reverse)
 	require.Equal(t, `COMMENT ON MATERIALIZED VIEW "public"."active_mv" IS 'active snapshot'`, plan.Changes[1].Cmd)
 	require.Equal(t, `CREATE INDEX "active_mv_id_idx" ON "public"."active_mv" ("id")`, plan.Changes[2].Cmd)
@@ -1960,6 +1963,20 @@ func TestPlanMaterializedViewDependencies(t *testing.T) {
 	require.Equal(t, `CREATE TABLE "public"."users" ("id" integer NOT NULL)`, plan.Changes[0].Cmd)
 	require.Equal(t, `CREATE MATERIALIZED VIEW "public"."base_mv" AS SELECT id FROM users`, plan.Changes[1].Cmd)
 	require.Equal(t, `CREATE MATERIALIZED VIEW "public"."child_mv" AS SELECT id FROM base_mv`, plan.Changes[2].Cmd)
+}
+
+func TestPlanMaterializedViewOptionsChange(t *testing.T) {
+	s := schema.New("public")
+	from := NewMaterializedView("events", "SELECT id FROM events").SetSchema(s)
+	to := NewMaterializedView("events", "SELECT id FROM events").SetSchema(s)
+	to.Attrs = append(to.Attrs, &MaterializedViewOptions{Unpopulated: true, Tablespace: "archive"})
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.ModifyObject{From: from, To: to},
+	})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 2)
+	require.Equal(t, `DROP MATERIALIZED VIEW "public"."events"`, plan.Changes[0].Cmd)
+	require.Equal(t, `CREATE MATERIALIZED VIEW "public"."events" TABLESPACE "archive" AS SELECT id FROM events WITH NO DATA`, plan.Changes[1].Cmd)
 }
 
 func TestPlanFunctions(t *testing.T) {
@@ -1995,6 +2012,211 @@ func TestPlanFunctions(t *testing.T) {
 	require.Equal(t, `CREATE OR REPLACE FUNCTION "public"."f" (integer) RETURNS integer LANGUAGE "sql" VOLATILE AS 'SELECT $1'`, changes.Changes[2].Reverse)
 	require.Equal(t, `DROP FUNCTION "public"."old" (text)`, changes.Changes[3].Cmd)
 	require.Equal(t, `CREATE FUNCTION "public"."old" (text) RETURNS text LANGUAGE "sql" VOLATILE AS 'SELECT $1'`, changes.Changes[3].Reverse)
+}
+
+func TestPlanFunctionReturnTypeChange(t *testing.T) {
+	s := schema.New("public")
+	from := &Function{Name: "answer", Schema: s, Returns: "integer", Lang: "sql", Body: "SELECT 42", Volatility: "VOLATILE"}
+	to := &Function{Name: "answer", Schema: s, Returns: "bigint", Lang: "sql", Body: "SELECT 42", Volatility: "VOLATILE"}
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.ModifyObject{From: from, To: to},
+	})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 2)
+	require.Equal(t, `DROP FUNCTION "public"."answer" ()`, plan.Changes[0].Cmd)
+	require.Equal(t, `CREATE FUNCTION "public"."answer" () RETURNS bigint LANGUAGE "sql" VOLATILE AS 'SELECT 42'`, plan.Changes[1].Cmd)
+}
+
+func TestPlanFunctionReplacementDependencies(t *testing.T) {
+	s := schema.New("public")
+	fromF := &Function{Name: "answer", Schema: s, Returns: "integer", Lang: "sql", Body: "SELECT 42", Volatility: "VOLATILE"}
+	toF := &Function{Name: "answer", Schema: s, Returns: "bigint", Lang: "sql", Body: "SELECT 42", Volatility: "VOLATILE"}
+	fromV := schema.NewView("answers", "SELECT answer()").SetSchema(s).
+		AddColumns(schema.NewIntColumn("answer", "integer")).AddDeps(fromF)
+	toV := schema.NewView("answers", "SELECT answer()").SetSchema(s).
+		AddColumns(schema.NewIntColumn("answer", "bigint")).AddDeps(toF)
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.ModifyObject{From: fromF, To: toF},
+		&schema.ModifyView{From: fromV, To: toV},
+	})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 4)
+	require.Equal(t, `DROP VIEW "public"."answers"`, plan.Changes[0].Cmd)
+	require.Equal(t, `DROP FUNCTION "public"."answer" ()`, plan.Changes[1].Cmd)
+	require.Equal(t, `CREATE FUNCTION "public"."answer" () RETURNS bigint LANGUAGE "sql" VOLATILE AS 'SELECT 42'`, plan.Changes[2].Cmd)
+	require.Equal(t, `CREATE VIEW "public"."answers" AS SELECT answer()`, plan.Changes[3].Cmd)
+}
+
+func TestPlanIncompatibleViewChange(t *testing.T) {
+	s := schema.New("public")
+	from := schema.NewView("users_v", "SELECT id FROM users").SetSchema(s).
+		AddColumns(schema.NewIntColumn("id", "int"))
+	to := schema.NewView("users_v", "SELECT name FROM users").SetSchema(s).
+		AddColumns(schema.NewStringColumn("name", "text"))
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.ModifyView{From: from, To: to},
+	})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 2)
+	require.Equal(t, `DROP VIEW "public"."users_v"`, plan.Changes[0].Cmd)
+	require.Equal(t, `CREATE VIEW "public"."users_v" AS SELECT name FROM users`, plan.Changes[1].Cmd)
+}
+
+func TestPlanTriggerEnabled(t *testing.T) {
+	s := schema.New("public")
+	tbl := schema.NewTable("users").SetSchema(s)
+	fn := &Function{Name: "audit", Schema: s}
+	trigger := func(mode string) *schema.Trigger {
+		tr := &schema.Trigger{Name: "audit", Table: tbl, ActionTime: "AFTER", Events: []string{"INSERT"}, ForEach: "ROW", Func: fn}
+		if mode != "O" {
+			tr.Attrs = append(tr.Attrs, &TriggerEnabled{V: mode})
+		}
+		return tr
+	}
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddTrigger{T: trigger("D")},
+		&schema.ModifyTrigger{From: trigger("O"), To: trigger("R")},
+	})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 3)
+	require.Equal(t, `CREATE TRIGGER "audit" AFTER INSERT ON "public"."users" FOR EACH ROW EXECUTE FUNCTION "public"."audit" ()`, plan.Changes[0].Cmd)
+	require.Equal(t, `ALTER TABLE "public"."users" DISABLE TRIGGER "audit"`, plan.Changes[1].Cmd)
+	require.Equal(t, `ALTER TABLE "public"."users" ENABLE REPLICA TRIGGER "audit"`, plan.Changes[2].Cmd)
+	require.Equal(t, `ALTER TABLE "public"."users" ENABLE TRIGGER "audit"`, plan.Changes[2].Reverse)
+}
+
+func TestPlanTriggerPostgres10(t *testing.T) {
+	s := schema.New("public")
+	tbl := schema.NewTable("users").SetSchema(s)
+	tr := &schema.Trigger{
+		Name: "audit", Table: tbl, ActionTime: "AFTER", Events: []string{"INSERT"}, ForEach: "ROW",
+		Func: &Function{Name: "audit", Schema: s},
+	}
+	plan, err := (&planApply{conn: &conn{version: 10_00_00}}).PlanChanges(context.Background(), "plan", []schema.Change{&schema.AddTrigger{T: tr}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Equal(t, `CREATE TRIGGER "audit" AFTER INSERT ON "public"."users" FOR EACH ROW EXECUTE PROCEDURE "public"."audit" ()`, plan.Changes[0].Cmd)
+}
+
+func TestPlanVirtualGeneratedColumn(t *testing.T) {
+	table := schema.NewTable("metrics").AddColumns(
+		schema.NewIntColumn("source", "int"),
+		schema.NewIntColumn("computed", "int").SetGeneratedExpr(&schema.GeneratedExpr{Expr: "source * 2", Type: "VIRTUAL"}),
+	)
+	plan, err := (&planApply{conn: &conn{version: 18_00_00}}).PlanChanges(context.Background(), "plan", []schema.Change{&schema.AddTable{T: table}})
+	require.NoError(t, err)
+	require.Equal(t, `CREATE TABLE "metrics" ("source" integer NOT NULL, "computed" integer NOT NULL GENERATED ALWAYS AS (source * 2) VIRTUAL)`, plan.Changes[0].Cmd)
+
+	_, err = (&planApply{conn: &conn{version: 17_00_00}}).PlanChanges(context.Background(), "plan", []schema.Change{&schema.AddTable{T: table}})
+	require.ErrorContains(t, err, `virtual generated column "computed" requires PostgreSQL 18 or later`)
+}
+
+func TestPlanVersionedIndexFeatures(t *testing.T) {
+	table := schema.NewTable("users")
+	id := schema.NewIntColumn("id", "int")
+	extra := schema.NewIntColumn("extra", "int")
+	table.AddColumns(id, extra)
+
+	include := schema.NewIndex("include_idx").AddColumns(id).AddAttrs(&IndexInclude{Columns: []*schema.Column{extra}})
+	table.AddIndexes(include)
+	_, err := (&planApply{conn: &conn{version: 10_00_00}}).PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddTable{T: table},
+	})
+	require.ErrorContains(t, err, `index "include_idx" uses INCLUDE, which requires PostgreSQL 11 or later`)
+
+	nulls := schema.NewUniqueIndex("nulls_idx").AddColumns(id).AddAttrs(&IndexNullsDistinct{V: false})
+	table.Indexes = []*schema.Index{nulls}
+	nulls.Table = table
+	_, err = (&planApply{conn: &conn{version: 14_00_00}}).PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddTable{T: table},
+	})
+	require.ErrorContains(t, err, `index "nulls_idx" uses NULLS NOT DISTINCT, which requires PostgreSQL 15 or later`)
+}
+
+func TestPlanVersionedViewFeatures(t *testing.T) {
+	s := schema.New("public")
+	v := schema.NewView("secure_users", "SELECT 1").SetSchema(s).AddAttrs(&ViewOptions{SecurityInvoker: true})
+	_, err := (&planApply{conn: &conn{version: 14_00_00}}).PlanChanges(context.Background(), "plan", []schema.Change{&schema.AddView{V: v}})
+	require.EqualError(t, err, `view "secure_users" uses security_invoker, which requires PostgreSQL 15 or later`)
+
+	m := NewMaterializedView("events", "SELECT 1").SetSchema(s)
+	m.Attrs = append(m.Attrs, &MaterializedViewOptions{AccessMethod: "heap"})
+	_, err = (&planApply{conn: &conn{version: 11_00_00}}).PlanChanges(context.Background(), "plan", []schema.Change{&schema.AddObject{O: m}})
+	require.EqualError(t, err, `materialized view "events" uses an access method, which requires PostgreSQL 12 or later`)
+}
+
+func TestPlanNotValidConstraints(t *testing.T) {
+	s := schema.New("public")
+	parentID := schema.NewIntColumn("id", "int")
+	parent := schema.NewTable("parents").SetSchema(s).AddColumns(parentID)
+	childID := schema.NewIntColumn("parent_id", "int")
+	child := schema.NewTable("children").SetSchema(s).AddColumns(childID)
+	child.AddForeignKeys(&schema.ForeignKey{
+		Symbol: "children_parent_fk", Table: child, Columns: []*schema.Column{childID},
+		RefTable: parent, RefColumns: []*schema.Column{parentID}, Attrs: []schema.Attr{&NotValid{}},
+	})
+	child.AddChecks(&schema.Check{Name: "positive_parent", Expr: "parent_id > 0", Attrs: []schema.Attr{&NotValid{}}})
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{&schema.AddTable{T: child}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 2)
+	require.Equal(t, `CREATE TABLE "public"."children" ("parent_id" integer NOT NULL)`, plan.Changes[0].Cmd)
+	require.Equal(t, `ALTER TABLE "public"."children" ADD CONSTRAINT "children_parent_fk" FOREIGN KEY ("parent_id") REFERENCES "public"."parents" ("id") NOT VALID, ADD CONSTRAINT "positive_parent" CHECK (parent_id > 0) NOT VALID`, plan.Changes[1].Cmd)
+}
+
+func TestPlanValidateConstraints(t *testing.T) {
+	s := schema.New("public")
+	parentID := schema.NewIntColumn("id", "int")
+	parent := schema.NewTable("parents").SetSchema(s).AddColumns(parentID)
+	childID := schema.NewIntColumn("parent_id", "int")
+	child := schema.NewTable("children").SetSchema(s).AddColumns(childID)
+	fromFK := &schema.ForeignKey{
+		Symbol: "children_parent_fk", Table: child, Columns: []*schema.Column{childID},
+		RefTable: parent, RefColumns: []*schema.Column{parentID}, Attrs: []schema.Attr{&NotValid{}},
+	}
+	toFK := &schema.ForeignKey{
+		Symbol: "children_parent_fk", Table: child, Columns: []*schema.Column{childID},
+		RefTable: parent, RefColumns: []*schema.Column{parentID},
+	}
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.ModifyTable{T: child, Changes: []schema.Change{
+			&schema.ModifyForeignKey{
+				From:   fromFK,
+				To:     toFK,
+				Change: schema.ChangeAttr,
+			},
+			&schema.ModifyCheck{
+				From: &schema.Check{Name: "positive_parent", Expr: "parent_id > 0", Attrs: []schema.Attr{&NotValid{}}},
+				To:   &schema.Check{Name: "positive_parent", Expr: "parent_id > 0"},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Equal(t, `ALTER TABLE "public"."children" VALIDATE CONSTRAINT "children_parent_fk", VALIDATE CONSTRAINT "positive_parent"`, plan.Changes[0].Cmd)
+	require.Empty(t, plan.Changes[0].Reverse)
+}
+
+func TestPlanUnsupportedSchemaObject(t *testing.T) {
+	s := schema.New("public")
+	_, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{
+		&schema.AddObject{O: &CompositeType{T: "address", Schema: s}},
+	})
+	require.EqualError(t, err, "adding schema object of type *postgres.CompositeType is not supported")
+}
+
+func TestPlanEnumComment(t *testing.T) {
+	s := schema.New("public")
+	from := &schema.EnumType{T: "status", Schema: s, Values: []string{"open"}, Attrs: []schema.Attr{&schema.Comment{Text: "old"}}}
+	to := &schema.EnumType{T: "status", Schema: s, Values: []string{"open"}, Attrs: []schema.Attr{&schema.Comment{Text: "new"}}}
+	plan, err := DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{&schema.ModifyObject{From: from, To: to}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Equal(t, `COMMENT ON TYPE "public"."status" IS 'new'`, plan.Changes[0].Cmd)
+	require.Equal(t, `COMMENT ON TYPE "public"."status" IS 'old'`, plan.Changes[0].Reverse)
+
+	plan, err = DefaultPlan.PlanChanges(context.Background(), "plan", []schema.Change{&schema.DropObject{O: to}})
+	require.NoError(t, err)
+	require.Equal(t, []string{`CREATE TYPE "public"."status" AS ENUM ('open')`, `COMMENT ON TYPE "public"."status" IS 'new'`}, plan.Changes[0].Reverse)
 }
 
 func TestPlanSequences(t *testing.T) {
@@ -2039,7 +2261,7 @@ func TestPlanDomains(t *testing.T) {
 		Null:    false,
 		Default: &schema.RawExpr{X: "'unknown'"},
 		Checks:  []*schema.Check{{Name: "email_check", Expr: "VALUE LIKE '%@%'"}},
-		Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}},
+		Attrs:   []schema.Attr{&schema.Comment{Text: "email domain"}, &schema.Collation{V: "custom_ci"}},
 	}
 	from := &DomainType{
 		T:      "positive",
@@ -2064,7 +2286,7 @@ func TestPlanDomains(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, changes.Changes, 9)
-	require.Equal(t, `CREATE DOMAIN "public"."email" AS text DEFAULT 'unknown' NOT NULL CONSTRAINT "email_check" CHECK (VALUE LIKE '%@%')`, changes.Changes[0].Cmd)
+	require.Equal(t, `CREATE DOMAIN "public"."email" AS text COLLATE "custom_ci" DEFAULT 'unknown' NOT NULL CONSTRAINT "email_check" CHECK (VALUE LIKE '%@%')`, changes.Changes[0].Cmd)
 	require.Equal(t, `DROP DOMAIN "public"."email"`, changes.Changes[0].Reverse)
 	require.Equal(t, `COMMENT ON DOMAIN "public"."email" IS 'email domain'`, changes.Changes[1].Cmd)
 	require.Equal(t, `ALTER DOMAIN "public"."positive" SET DEFAULT 1`, changes.Changes[2].Cmd)

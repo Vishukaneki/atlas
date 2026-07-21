@@ -78,17 +78,18 @@ func (d *diff) TableAttrDiff(from, to *schema.Table, opts *schema.DiffOptions) (
 	}
 	changes = append(changes, change...)
 	return append(changes, sqlx.CheckDiffMode(from, to, opts.Mode, func(c1, c2 *schema.Check) bool {
-		return sqlx.Has(c1.Attrs, &NoInherit{}) == sqlx.Has(c2.Attrs, &NoInherit{})
+		return sqlx.Has(c1.Attrs, &NoInherit{}) == sqlx.Has(c2.Attrs, &NoInherit{}) &&
+			sqlx.Has(c1.Attrs, &NotValid{}) == sqlx.Has(c2.Attrs, &NotValid{})
 	})...), nil
 }
 
 // ColumnChange returns the schema changes (if any) for migrating one column to the other.
-func (d *diff) ColumnChange(_ *schema.Table, from, to *schema.Column, _ *schema.DiffOptions) (schema.Change, error) {
+func (d *diff) ColumnChange(t *schema.Table, from, to *schema.Column, _ *schema.DiffOptions) (schema.Change, error) {
 	change := sqlx.CommentChange(from.Attrs, to.Attrs)
 	if from.Type.Null != to.Type.Null {
 		change |= schema.ChangeNull
 	}
-	changed, err := d.typeChanged(from, to)
+	changed, err := d.typeChanged(t, from, to)
 	if err != nil {
 		return sqlx.NoChange, err
 	}
@@ -151,8 +152,8 @@ func (d *diff) defaultChanged(from, to *schema.Column) (bool, error) {
 func (*diff) generatedChanged(from, to *schema.Column) (bool, error) {
 	var fromX, toX schema.GeneratedExpr
 	switch fromHas, toHas := sqlx.Has(from.Attrs, &fromX), sqlx.Has(to.Attrs, &toX); {
-	case fromHas && toHas && sqlx.MayWrap(fromX.Expr) != sqlx.MayWrap(toX.Expr):
-		return false, fmt.Errorf("changing the generation expression for a column %q is not supported", from.Name)
+	case fromHas && toHas && (sqlx.MayWrap(fromX.Expr) != sqlx.MayWrap(toX.Expr) || generatedType(fromX.Type) != generatedType(toX.Type)):
+		return false, fmt.Errorf("changing the generation expression or type for a column %q is not supported", from.Name)
 	case !fromHas && toHas:
 		return false, fmt.Errorf("changing column %q to generated column is not supported (drop and add is required)", from.Name)
 	default:
@@ -285,8 +286,8 @@ func (*diff) ReferenceChanged(from, to schema.ReferenceOption) bool {
 }
 
 // ForeignKeyAttrChanged reports if any of the foreign-key attributes were changed.
-func (*diff) ForeignKeyAttrChanged(_, _ []schema.Attr) bool {
-	return false
+func (*diff) ForeignKeyAttrChanged(from, to []schema.Attr) bool {
+	return sqlx.Has(from, &NotValid{}) != sqlx.Has(to, &NotValid{})
 }
 
 // DiffOptions defines PostgreSQL specific schema diffing process.
@@ -334,8 +335,12 @@ func (*diff) AnnotateChanges(changes []schema.Change, opts *schema.DiffOptions) 
 	return changes, nil
 }
 
-func (d *diff) typeChanged(from, to *schema.Column) (bool, error) {
-	return typeChanged(from, to, d.conn.schema)
+func (d *diff) typeChanged(t *schema.Table, from, to *schema.Column) (bool, error) {
+	ns := d.conn.schema
+	if ns == "" && t.Schema != nil {
+		ns = t.Schema.Name
+	}
+	return typeChanged(from, to, ns)
 }
 
 func typeChanged(from, to *schema.Column, ns string) (bool, error) {
@@ -365,7 +370,7 @@ func typeChanged(from, to *schema.Column, ns string) (bool, error) {
 		changed = toT.T != fromT.T &&
 			// In case the type is defined with schema qualifier, but returned without
 			// (inspecting a schema scope), or vice versa, remove before comparing.
-			ns != "" && trimSchema(toT.T, ns) != trimSchema(toT.T, ns)
+			(ns == "" || trimSchema(toT.T, ns) != trimSchema(fromT.T, ns))
 	case *CompositeType:
 		toT := toT.(*CompositeType)
 		changed = toT.T != fromT.T ||

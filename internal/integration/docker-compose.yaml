@@ -119,6 +119,39 @@ services:
     ports:
       - "5435:5432"
 
+  postgres16:
+    container_name: atlas-integration-postgres16
+    image: postgres:16
+    environment:
+      POSTGRES_DB: test
+      POSTGRES_PASSWORD: pass
+    healthcheck:
+      test: pg_isready -U postgres
+    ports:
+      - "5436:5432"
+
+  postgres17:
+    container_name: atlas-integration-postgres17
+    image: postgres:17
+    environment:
+      POSTGRES_DB: test
+      POSTGRES_PASSWORD: pass
+    healthcheck:
+      test: pg_isready -U postgres
+    ports:
+      - "5437:5432"
+
+  postgres18:
+    container_name: atlas-integration-postgres18
+    image: postgres:18
+    environment:
+      POSTGRES_DB: test
+      POSTGRES_PASSWORD: pass
+    healthcheck:
+      test: pg_isready -U postgres
+    ports:
+      - "5438:5432"
+
 
   mariadb:
     container_name: atlas-integration-mariadb

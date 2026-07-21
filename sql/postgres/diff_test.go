@@ -655,6 +655,55 @@ func TestDefaultDiff(t *testing.T) {
 	require.IsType(t, &schema.DropTable{}, changes[0])
 }
 
+func TestTypeChangedUserDefined(t *testing.T) {
+	column := func(typ string) *schema.Column {
+		return &schema.Column{Name: "value", Type: &schema.ColumnType{Type: &UserDefinedType{T: typ}}}
+	}
+	changed, err := typeChanged(column("public.status"), column("public.priority"), "public")
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	changed, err = typeChanged(column("public.status"), column("status"), "public")
+	require.NoError(t, err)
+	require.False(t, changed)
+
+	table := schema.NewTable("users").SetSchema(schema.New("public"))
+	changed, err = (&diff{conn: &conn{}}).typeChanged(table, column("public.hstore"), column("hstore"))
+	require.NoError(t, err)
+	require.False(t, changed)
+}
+
+func TestGeneratedTypeChange(t *testing.T) {
+	column := func(kind string) *schema.Column {
+		return schema.NewIntColumn("value", "int").SetGeneratedExpr(&schema.GeneratedExpr{Expr: "source * 2", Type: kind})
+	}
+	changed, err := (&diff{}).generatedChanged(column("STORED"), column("VIRTUAL"))
+	require.False(t, changed)
+	require.EqualError(t, err, `changing the generation expression or type for a column "value" is not supported`)
+}
+
+func TestDiffNotValidConstraints(t *testing.T) {
+	d := &diff{}
+	require.True(t, d.ForeignKeyAttrChanged([]schema.Attr{&NotValid{}}, nil))
+	require.True(t, d.ForeignKeyAttrChanged(nil, []schema.Attr{&NotValid{}}))
+	require.False(t, d.ForeignKeyAttrChanged([]schema.Attr{&NotValid{}}, []schema.Attr{&NotValid{}}))
+
+	from := schema.NewTable("users").AddChecks(&schema.Check{
+		Name: "positive_id", Expr: "id > 0", Attrs: []schema.Attr{&NotValid{}},
+	})
+	to := schema.NewTable("users").AddChecks(&schema.Check{Name: "positive_id", Expr: "id > 0"})
+	changes, err := d.TableAttrDiff(from, to, &schema.DiffOptions{})
+	require.NoError(t, err)
+	require.EqualValues(t, []schema.Change{&schema.ModifyCheck{From: from.Attrs[0].(*schema.Check), To: to.Attrs[0].(*schema.Check)}}, changes)
+}
+
+func TestDiffUnsupportedSchemaObject(t *testing.T) {
+	from := schema.New("public")
+	to := schema.New("public").AddObjects(&CompositeType{T: "address"})
+	_, err := DefaultDiff.SchemaDiff(from, to)
+	require.EqualError(t, err, "diffing schema object of type *postgres.CompositeType is not supported")
+}
+
 func TestDiff_Sequences(t *testing.T) {
 	db, m, err := sqlmock.New()
 	require.NoError(t, err)
@@ -738,6 +787,12 @@ func TestDiff_MaterializedViews(t *testing.T) {
 		NewMaterializedView("unchanged", "SELECT 1"),
 		NewMaterializedView("added", "SELECT 1"),
 	)
+	from.Objects[2].(*MaterializedView).AddColumns(&schema.Column{
+		Name: "id", Type: &schema.ColumnType{Type: &schema.IntegerType{T: "integer"}, Raw: "integer"},
+	})
+	to.Objects[1].(*MaterializedView).AddColumns(&schema.Column{
+		Name: "id", Type: &schema.ColumnType{Type: &schema.IntegerType{T: "integer"}},
+	})
 	changes, err := DefaultDiff.SchemaDiff(from, to)
 	require.NoError(t, err)
 	require.EqualValues(t, []schema.Change{
@@ -745,6 +800,15 @@ func TestDiff_MaterializedViews(t *testing.T) {
 		&schema.ModifyObject{From: from.Objects[1], To: to.Objects[0]},
 		&schema.AddObject{O: to.Objects[2]},
 	}, changes)
+}
+
+func TestDiff_MaterializedViewDefaultAccessMethod(t *testing.T) {
+	from := schema.New("public").AddObjects(NewMaterializedView("numbers", "SELECT 1"))
+	to := schema.New("public").AddObjects(NewMaterializedView("numbers", "SELECT 1"))
+	to.Objects[0].(*MaterializedView).Attrs = append(to.Objects[0].(*MaterializedView).Attrs, &MaterializedViewOptions{AccessMethod: "heap"})
+	changes, err := (&diff{conn: &conn{accessMethod: "heap"}}).SchemaObjectDiff(from, to, &schema.DiffOptions{})
+	require.NoError(t, err)
+	require.Empty(t, changes)
 }
 
 func TestDiff_TriggerDiff(t *testing.T) {

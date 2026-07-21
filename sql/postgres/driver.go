@@ -599,8 +599,9 @@ var (
 		View:  viewSpec,
 	}
 	scanFuncs = &specutil.ScanFuncs{
-		Table: convertTable,
-		View:  convertView,
+		Table:      convertTable,
+		View:       convertView,
+		ForeignKey: convertForeignKey,
 	}
 )
 
@@ -637,6 +638,9 @@ func (s *state) addObject(add *schema.AddObject) error {
 			Reverse: drop,
 			Comment: fmt.Sprintf("create enum type %q", o.T),
 		})
+		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
+			s.append(s.enumComment(add, o, c.Text, ""))
+		}
 	case *Function:
 		create, drop := s.createDropFunction(o)
 		s.append(&migrate.Change{
@@ -679,7 +683,7 @@ func (s *state) addObject(add *schema.AddObject) error {
 	case *MaterializedView:
 		return s.addMaterializedView(add, o)
 	default:
-		// unsupported object type.
+		return fmt.Errorf("adding schema object of type %T is not supported", add.O)
 	}
 	return nil
 }
@@ -688,18 +692,26 @@ func (s *state) dropObject(drop *schema.DropObject) error {
 	switch o := drop.O.(type) {
 	case *schema.EnumType:
 		create, dropE := s.createDropEnum(o)
+		var reverse any = create
+		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
+			reverse = []string{create, s.enumComment(nil, o, c.Text, "").Cmd}
+		}
 		s.append(&migrate.Change{
 			Source:  drop,
 			Cmd:     dropE,
-			Reverse: create,
+			Reverse: reverse,
 			Comment: fmt.Sprintf("drop enum type %q", o.T),
 		})
 	case *Function:
 		create, dropF := s.createDropFunction(o)
+		var reverse any = create
+		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
+			reverse = []string{create, s.functionComment(nil, o, c.Text, "").Cmd}
+		}
 		s.append(&migrate.Change{
 			Source:  drop,
 			Cmd:     dropF,
-			Reverse: create,
+			Reverse: reverse,
 			Comment: fmt.Sprintf("drop function %q", o.Name),
 		})
 	case *Sequence:
@@ -707,10 +719,14 @@ func (s *state) dropObject(drop *schema.DropObject) error {
 		if err != nil {
 			return err
 		}
+		var reverse any = create
+		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
+			reverse = []string{create, s.sequenceComment(nil, o, c.Text, "").Cmd}
+		}
 		s.append(&migrate.Change{
 			Source:  drop,
 			Cmd:     dropS,
-			Reverse: create,
+			Reverse: reverse,
 			Comment: fmt.Sprintf("drop sequence %q", o.Name),
 		})
 	case *DomainType:
@@ -718,16 +734,20 @@ func (s *state) dropObject(drop *schema.DropObject) error {
 		if err != nil {
 			return err
 		}
+		var reverse any = create
+		if c := (schema.Comment{}); sqlx.Has(o.Attrs, &c) {
+			reverse = []string{create, s.domainComment(nil, o, c.Text, "").Cmd}
+		}
 		s.append(&migrate.Change{
 			Source:  drop,
 			Cmd:     dropD,
-			Reverse: create,
+			Reverse: reverse,
 			Comment: fmt.Sprintf("drop domain %q", o.T),
 		})
 	case *MaterializedView:
 		return s.dropMaterializedView(drop, o)
 	default:
-		// unsupported object type.
+		return fmt.Errorf("dropping schema object of type %T is not supported", drop.O)
 	}
 	return nil
 }
@@ -740,6 +760,9 @@ func (s *state) modifyObject(modify *schema.ModifyObject) error {
 		to, ok := modify.To.(*Function)
 		if !ok {
 			return fmt.Errorf("altering objects (%T) to (%T) is not supported", modify.From, modify.To)
+		}
+		if from.Returns != to.Returns {
+			return fmt.Errorf("function return type replacement was not expanded before planning")
 		}
 		s.append(&migrate.Change{
 			Source:  modify,
@@ -796,7 +819,7 @@ func (s *state) modifyObject(modify *schema.ModifyObject) error {
 		}
 		return s.modifyMaterializedView(modify, from, to)
 	}
-	return nil // unimplemented.
+	return fmt.Errorf("modifying schema objects (%T to %T) is not supported", modify.From, modify.To)
 }
 
 // RealmObjectDiff returns a changeset for migrating realm (database) objects
@@ -807,7 +830,7 @@ func (*diff) RealmObjectDiff(_, _ *schema.Realm) ([]schema.Change, error) {
 
 // SchemaObjectDiff returns a changeset for migrating schema objects from
 // one state to the other.
-func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([]schema.Change, error) {
+func (d *diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([]schema.Change, error) {
 	var changes []schema.Change
 	// Drop or modify objects.
 	for _, o1 := range from.Objects {
@@ -821,7 +844,7 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 				changes = append(changes, &schema.DropObject{O: o1})
 				continue
 			}
-			if e2 := o2.(*schema.EnumType); !sqlx.ValuesEqual(o1.Values, e2.Values) {
+			if e2 := o2.(*schema.EnumType); !sqlx.ValuesEqual(o1.Values, e2.Values) || commentText(o1.Attrs) != commentText(e2.Attrs) {
 				changes = append(changes, &schema.ModifyObject{From: o1, To: e2})
 			}
 		case *Function:
@@ -869,11 +892,11 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 				changes = append(changes, &schema.DropObject{O: o1})
 				continue
 			}
-			if m2 := o2.(*MaterializedView); materializedViewChanged(o1, m2) {
+			if m2 := o2.(*MaterializedView); materializedViewChanged(o1, m2, d.accessMethod) {
 				changes = append(changes, &schema.ModifyObject{From: o1, To: m2})
 			}
 		default:
-			continue // Unsupported object type.
+			return nil, fmt.Errorf("diffing schema object of type %T is not supported", o1)
 		}
 	}
 	// Add new objects.
@@ -915,7 +938,7 @@ func (*diff) SchemaObjectDiff(from, to *schema.Schema, _ *schema.DiffOptions) ([
 				changes = append(changes, &schema.AddObject{O: o1})
 			}
 		default:
-			continue // Unsupported object type.
+			return nil, fmt.Errorf("diffing schema object of type %T is not supported", o1)
 		}
 	}
 	return changes, nil
@@ -1118,6 +1141,13 @@ func convertDomains(domains []*domain, r *schema.Realm) (map[string]*DomainType,
 			}
 			d.Attrs = append(d.Attrs, &schema.Comment{Text: c})
 		}
+		if attr, ok := spec.Attr("collate"); ok {
+			c, err := attr.String()
+			if err != nil {
+				return nil, err
+			}
+			d.Attrs = append(d.Attrs, &schema.Collation{V: c})
+		}
 		s.AddObjects(d)
 		byName[spec.Name] = d
 	}
@@ -1217,11 +1247,15 @@ func normalizeRealm(*schema.Realm) error {
 func objectSpec(d *doc, spec *specutil.SchemaSpec, s *schema.Schema) error {
 	for _, o := range s.Objects {
 		if e, ok := o.(*schema.EnumType); ok {
-			d.Enums = append(d.Enums, &enum{
+			enumSpec := &enum{
 				Name:   e.T,
 				Values: e.Values,
 				Schema: specutil.SchemaRef(spec.Schema.Name),
-			})
+			}
+			if c := (schema.Comment{}); sqlx.Has(e.Attrs, &c) {
+				enumSpec.Extra.Attrs = append(enumSpec.Extra.Attrs, schemahcl.StringAttr("comment", c.Text))
+			}
+			d.Enums = append(d.Enums, enumSpec)
 		} else if f, ok := o.(*Function); ok {
 			d.Functions = append(d.Functions, functionSpec(f))
 		} else if s, ok := o.(*Sequence); ok {
@@ -1242,6 +1276,8 @@ func objectSpec(d *doc, spec *specutil.SchemaSpec, s *schema.Schema) error {
 				return err
 			}
 			d.Materialized = append(d.Materialized, spec)
+		} else {
+			return fmt.Errorf("postgres: marshaling schema object of type %T is not supported", o)
 		}
 	}
 	return nil
@@ -1267,6 +1303,13 @@ func convertTypes(d *doc, r *schema.Realm) error {
 			return fmt.Errorf("schema %q defined on enum %q was not found in realm", ns, e.Name)
 		}
 		e1 := &schema.EnumType{T: e.Name, Schema: es, Values: e.Values}
+		if attr, ok := e.Attr("comment"); ok {
+			comment, err := attr.String()
+			if err != nil {
+				return err
+			}
+			e1.Attrs = append(e1.Attrs, &schema.Comment{Text: comment})
+		}
 		es.AddObjects(e1)
 		enums[e.Name] = e1
 	}
@@ -1300,10 +1343,11 @@ func convertTypes(d *doc, r *schema.Realm) error {
 				typ = d
 			default:
 				if n, ok := arrayType(c.Type.T); ok {
-					if e := enums[n]; e != nil {
+					_, n = parseFmtType(n)
+					if e, ok := enums[n]; ok {
 						typ = e
-					} else {
-						typ = domains[n]
+					} else if d, ok := domains[n]; ok {
+						typ = d
 					}
 				}
 			}
