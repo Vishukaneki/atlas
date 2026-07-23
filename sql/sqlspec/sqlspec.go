@@ -46,6 +46,17 @@ type (
 		Range *hcl.Range `spec:",range"`
 	}
 
+	// MaterializedView holds the common specification fields shared by SQL
+	// dialects that expose materialized views.
+	MaterializedView struct {
+		Name      string         `spec:",name"`
+		Qualifier string         `spec:",qualifier"`
+		Schema    *schemahcl.Ref `spec:"schema"`
+		As        cty.Value      `spec:"as"`
+		schemahcl.DefaultExtension
+		Range *hcl.Range `spec:",range"`
+	}
+
 	// Column holds a specification for a column in an SQL table.
 	Column struct {
 		Name string          `spec:",name"`
@@ -143,6 +154,18 @@ func (v *View) SetQualifier(q string) { v.Qualifier = q }
 // SchemaRef returns the schema reference for the view.
 func (v *View) SchemaRef() *schemahcl.Ref { return v.Schema }
 
+// Label returns the defaults label used for the materialized-view resource.
+func (v *MaterializedView) Label() string { return v.Name }
+
+// QualifierLabel returns the materialized-view qualifier, if any.
+func (v *MaterializedView) QualifierLabel() string { return v.Qualifier }
+
+// SetQualifier sets the materialized-view qualifier.
+func (v *MaterializedView) SetQualifier(q string) { v.Qualifier = q }
+
+// SchemaRef returns the schema reference for the materialized view.
+func (v *MaterializedView) SchemaRef() *schemahcl.Ref { return v.Schema }
+
 // Label returns the defaults label used for the sequence resource.
 func (s *Sequence) Label() string { return s.Name }
 
@@ -158,6 +181,7 @@ func (s *Sequence) SchemaRef() *schemahcl.Ref { return s.Schema }
 func init() {
 	schemahcl.Register("table", &Table{})
 	schemahcl.Register("view", &View{})
+	schemahcl.Register("materialized_view", &MaterializedView{})
 	schemahcl.Register("sequence", &Sequence{})
 	schemahcl.Register("schema", &Schema{})
 }

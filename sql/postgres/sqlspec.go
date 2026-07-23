@@ -281,7 +281,6 @@ func init() {
 	schemahcl.Register("enum", &enum{})
 	schemahcl.Register("function", &function{})
 	schemahcl.Register("trigger", &trigger{})
-	schemahcl.Register("materialized_view", &materializedView{})
 	schemahcl.Register("domain", &domain{})
 	schemahcl.Register("policy", &policy{})
 	schemahcl.Register("composite", &composite{})

@@ -13,6 +13,23 @@ The whole integration suite is then run by executing within this directory:
 go test ./...
 ```
 
+### Amazon Redshift
+
+Redshift is tested against a live endpoint rather than a local container. Set
+`REDSHIFT_URL` to a disposable database before running the focused round-trip
+test:
+
+```shell
+REDSHIFT_URL='redshift://user:pass@host:5439/database?sslmode=require' \
+  go test -run='^TestRedshift_RoundTrip$'
+```
+
+The test creates a uniquely named schema and drops it with `CASCADE` during
+cleanup. The configured user must be allowed to create schemas and tables.
+Set `REDSHIFT_RESTRICTED_URL` as well to verify that a second, non-owner user
+with metadata and table access can inspect the created schema. The test skips
+when `REDSHIFT_URL` is unset.
+
 #### Selectively running tests
 
 Running all integration tests (and keeping all database containers up all the time) consumes time and resources (and

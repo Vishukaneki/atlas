@@ -1,1136 +1,205 @@
-# Postgres Driver Support Documentation
+# PostgreSQL Driver: Architecture, Support, and Verification
 
-This document explains the production-grade view, materialized view, function, sequence, trigger, and domain support added to the Postgres driver path. It focuses on how these objects move through Atlas from database inspection, into the internal schema model, through diffing, migration planning, SQL generation, and HCL/SQLSpec serialization.
+This document describes the PostgreSQL driver's current behavior in this repository. It is intended for maintainers who need to understand, review, or extend the driver without breaking round-trip fidelity across PostgreSQL versions.
 
-The current implemented scope is ordinary Postgres views, materialized views, ordinary Postgres functions, standalone Postgres sequences, ordinary table/view triggers, and standalone Postgres domains. Extensions, procedures, refresh policy, and ownership/permission handling are separate follow-up areas.
+The driver supports PostgreSQL 10 and later. Its core contract is:
 
-## Scope
-
-Implemented:
-
-- First-class schema changes for views:
-  - `schema.AddView`
-  - `schema.DropView`
-  - `schema.ModifyView`
-  - `schema.RenameView`
-- Postgres inspection of ordinary views.
-- Postgres inspection of view columns.
-- Postgres inspection and SQLSpec support for native view options:
-  - `security_barrier`
-  - `security_invoker`
-  - `check_option`
-- Generic diff support for adding, dropping, and modifying views.
-- Generic sorting support for declared and catalog-inferred dependencies.
-- Postgres migration planning for creating, dropping, replacing, and renaming views.
-- SQLSpec/HCL support for `view` blocks.
-- Dev database normalization support for creating views in dev schemas.
-- Exclusion support for views.
-- Tests for inspect, diff, migration planning, and SQLSpec round trips.
-- Driver-specific Postgres materialized view objects:
-  - inspection through `InspectViews`
-  - column and index inspection
-  - diff through `AddObject`, `DropObject`, and `ModifyObject`
-  - migration planning through `CREATE MATERIALIZED VIEW`, `DROP MATERIALIZED VIEW`, and index DDL
-  - SQLSpec/HCL `materialized_view` blocks
-  - dependency ordering with tables, views, functions, and other materialized views
-- Driver-specific Postgres function objects:
-  - inspection through `InspectFuncs`
-  - diff through `AddObject`, `DropObject`, and `ModifyObject`
-  - migration planning through `CREATE FUNCTION`, `CREATE OR REPLACE FUNCTION`, and `DROP FUNCTION`
-  - SQLSpec/HCL `function` blocks
-- Function options for:
-  - `COST`
-  - `ROWS`
-  - `PARALLEL`
-  - function-local `SET` clauses
-- Standalone Postgres sequence objects:
-  - inspection through `InspectObjects`
-  - diff through `AddObject`, `DropObject`, and `ModifyObject`
-  - migration planning through `CREATE SEQUENCE`, `ALTER SEQUENCE`, and `DROP SEQUENCE`
-  - SQLSpec/HCL `sequence` blocks
-- Standalone Postgres domain objects:
-  - inspection through `InspectTypes`
-  - diff through `AddObject`, `DropObject`, and `ModifyObject`
-  - migration planning through `CREATE DOMAIN`, `ALTER DOMAIN`, and `DROP DOMAIN`
-  - default, nullability, check constraints, comments, and HCL `domain` blocks
-  - dependency ordering before tables/functions that use the domain
-- Table-owned trigger support:
-  - inspection through `InspectTriggers`
-  - diff through `AddTrigger`, `DropTrigger`, and `ModifyTrigger`
-  - migration planning through `CREATE TRIGGER` and `DROP TRIGGER`
-  - SQLSpec/HCL `trigger` blocks
-- Catalog-backed dependency inference for views, functions, and triggers.
-
-Not implemented in this pass:
-
-- Materialized view refresh policy.
-- View ownership, grants, and privileges.
-- Procedures.
-- Function ownership, grants, privileges, support functions, leakproof, and transforms.
-- Extensions as first-class `schema.Object` structs.
-- Sequence ownership and privileges.
-- Domain ownership, privileges, `OWNED BY`, and base-type alteration.
-
-## Data Model
-
-Atlas already had a `schema.View` type in `sql/schema/schema.go`.
-
-The view model is:
-
-```go
-type View struct {
-    Name    string
-    Schema  *Schema
-    Def     string
-    Columns []*Column
-    Attrs   []Attr
-    Deps    []Object
-}
+```text
+PostgreSQL catalogs
+        |
+        v
+inspection -> schema model -> diff -> dependency ordering -> migration plan
+                       ^                                      |
+                       |                                      v
+                       +------------ HCL/SQLSpec <---------- SQL
 ```
 
-The added work makes this existing model participate in the same lifecycle as tables.
+A feature is considered complete only when its information survives every applicable stage. Supporting a clause in generated SQL is not enough if inspection drops it, diffing misclassifies it, HCL cannot express it, or migration ordering makes it unsafe.
 
-Important helpers:
+## Driver responsibilities
 
-- `schema.NewView(name, def)` creates a view.
-- `(*schema.View).SetSchema(s)` assigns the parent schema.
-- `(*schema.View).SetComment(c)` stores a `schema.Comment`.
-- `(*schema.View).AddAttrs(attrs...)` attaches view-specific attributes.
-- `(*schema.View).AddColumns(columns...)` attaches inspected view columns.
-- `(*schema.View).AddDeps(objects...)` records dependencies.
-- `(*schema.Schema).AddViews(views...)` attaches views to a schema.
-- `(*schema.Schema).View(name)` finds a view by name.
+`sql/postgres` provides four closely related capabilities:
 
-## Inspect Flow
+1. Inspect PostgreSQL catalogs into Atlas schema objects.
+2. Encode and decode those objects through PostgreSQL HCL/SQLSpec.
+3. Diff current and desired schemas using PostgreSQL semantics and defaults.
+4. Plan ordered, reversible SQL where PostgreSQL permits a safe reverse operation.
 
-Inspection is the path from a live Postgres database into Atlas's `schema.Realm` or `schema.Schema`.
+The implementation deliberately uses PostgreSQL catalog state as the source of truth. It does not parse emitted SQL back into a model to recover information that inspection failed to capture.
 
-The relevant files are:
+### Main implementation areas
 
-- `sql/schema/inspect.go`
-- `sql/internal/sqlx/sqlx.go`
-- `sql/postgres/inspect.go`
-- `sql/postgres/inspect_test.go`
+| Area | Primary files | Responsibility |
+| --- | --- | --- |
+| Connection and server capabilities | `driver.go` | Server version, schema binding, default table access method, normalization, locking, snapshots |
+| Catalog inspection | `inspect.go` | Schemas, types, tables, views, materialized views, functions, sequences, triggers, dependencies |
+| PostgreSQL diff semantics | `diff.go`, `materialized.go` | Default-aware equality, object identity, modification classification |
+| Migration planning | `migrate.go` | SQL generation, version validation, reverse statements, dependency-safe replacements |
+| HCL/SQLSpec | `sqlspec.go` | Resource conversion, references, attributes, explicit rejection of unsupported objects |
+| Tests | `*_test.go`, `internal/integration/postgres_test.go` | Unit, planner, codec, and live PostgreSQL round trips |
 
-### Inspect Mode
+## Inspection pipeline
 
-Views are controlled by `schema.InspectViews`.
+`InspectRealm` and `InspectSchema` derive their work from `schema.InspectMode`. A zero mode means full inspection.
 
-Default inspection mode is computed by `sqlx.ModeInspectSchema` and `sqlx.ModeInspectRealm`. When inspect options are nil or empty, Atlas uses a broad default mode that includes views:
+| Inspect mode | PostgreSQL resources |
+| --- | --- |
+| `InspectSchemas` | Schemas and schema comments |
+| `InspectTypes` | Enums and domains, including comments and dependencies |
+| `InspectTables` | Tables, columns, constraints, indexes, partitions, comments, and table attributes |
+| `InspectViews` | Ordinary views and materialized views |
+| `InspectFuncs` | Ordinary functions |
+| `InspectObjects` | Standalone sequences |
+| `InspectTriggers` | Non-internal table triggers |
 
-```go
-schema.InspectSchemas |
-schema.InspectTables |
-schema.InspectViews |
-schema.InspectFuncs |
-...
-```
+Inspection order is intentional:
 
-That means calls like these should include views:
+1. Types are loaded before columns and function dependencies are linked.
+2. Tables are loaded before views, materialized views, and triggers.
+3. Views and functions are loaded before catalog dependencies are resolved.
+4. Triggers are loaded after their tables and functions exist in the realm.
+5. Dependencies are linked only after the relevant object sets have been inspected.
 
-```go
-drv.InspectSchema(ctx, "public", nil)
-drv.InspectRealm(ctx, nil)
-```
+Realm inspection temporarily clears `search_path`. This forces catalog formatting functions to return qualified user-defined types and avoids confusing same-named objects in different schemas. Schema-scoped comparison still treats an explicitly qualified type and the equivalent local unqualified type as equal.
 
-Views are skipped only when a caller narrows the mode explicitly:
+Extension-owned objects are excluded where applicable through `pg_depend` with dependency type `e`. Internal triggers and table-owned serial/identity sequences are also excluded from the corresponding standalone object sets.
 
-```go
-drv.InspectSchema(ctx, "public", &schema.InspectOptions{
-    Mode: schema.InspectTables,
-})
-```
+## Support matrix
 
-In that example, only tables are requested, so views are not queried.
+The table below describes lifecycle support in this repository, not every feature PostgreSQL itself provides.
 
-### InspectSchema
+| Resource or feature | Inspect | HCL round trip | Diff | Plan SQL | Notes |
+| --- | :---: | :---: | :---: | :---: | --- |
+| Schemas and comments | Yes | Yes | Yes | Yes | Schema drops use `CASCADE` |
+| Tables, columns, PK/FK/checks | Yes | Yes | Yes | Yes | Includes PostgreSQL-specific table and column attributes |
+| Indexes | Yes | Yes | Yes | Yes | Includes predicates, expressions, opclasses, `INCLUDE`, BRIN options, and `NULLS NOT DISTINCT` |
+| Enums and comments | Yes | Yes | Yes | Yes | Enum value changes follow PostgreSQL restrictions |
+| Domains | Yes | Yes | Yes | Yes | Unsafe base-type changes are rejected |
+| Ordinary views | Yes | Yes | Yes | Yes | Options and dependency ordering are preserved |
+| Materialized views | Yes | Yes | Yes | Yes | Columns, indexes, physical options, population state, and dependencies are preserved |
+| Ordinary functions | Yes | Yes | Yes | Yes | Procedures and aggregates are not ordinary functions here |
+| Standalone sequences | Yes | Yes | Yes | Yes | Table-owned serial/identity sequences are not duplicated |
+| Table triggers | Yes | Yes | Yes | Yes | Includes comments and enabled mode |
+| `NOT VALID` FK/check constraints | Yes | Yes | Yes | Yes | Validation is planned without rebuilding the constraint |
+| Stored generated columns | Yes | Yes | Yes | Yes | Existing PostgreSQL behavior |
+| Virtual generated columns | Yes | Yes | Yes | Yes | PostgreSQL 18 and later only |
 
-`sql/postgres/inspect.go` wires views into schema inspection:
+## PostgreSQL version compatibility
 
-```go
-if mode.Is(schema.InspectViews) {
-    if err := i.views(ctx, r); err != nil {
-        return nil, err
-    }
-}
-```
+The driver rejects PostgreSQL versions older than 10 when opened. Features introduced later are either selected through version-specific catalog queries or rejected before invalid SQL is planned.
 
-This runs after schema discovery and table inspection. It receives a realm containing the target schema, then fills `Schema.Views`.
+| Feature | Minimum PostgreSQL version | Driver behavior |
+| --- | ---: | --- |
+| Base driver | 10 | Versions below 10 are rejected |
+| Trigger `EXECUTE FUNCTION` spelling | 11 | PostgreSQL 10 plans `EXECUTE PROCEDURE` |
+| Index `INCLUDE` | 11 | Rejected on PostgreSQL 10 |
+| Materialized-view `USING` access method | 12 | Omitted during inspection/planning on older versions |
+| `pg_proc.prokind` function classification | 11 | PostgreSQL 10 uses `proisagg` and `proiswindow` |
+| SQL-standard function body catalog field | 14 | Inspection detects and rejects bodies the model cannot reproduce |
+| View `security_invoker` | 15 | Rejected on older versions |
+| Index `NULLS NOT DISTINCT` | 15 | Rejected on older versions |
+| Virtual generated columns | 18 | Rejected on older versions; inspected separately on 18+ |
 
-### InspectRealm
+Version gates belong next to the catalog or SQL behavior they protect. A new PostgreSQL feature should not be implemented as an unconditional query or clause with the expectation that callers will choose a compatible server.
 
-Realm inspection uses the same view query, but across all selected schemas:
+## Tables, constraints, columns, and indexes
 
-```go
-if mode.Is(schema.InspectViews) {
-    if err := i.views(ctx, r); err != nil {
-        return nil, err
-    }
-}
-```
+The mature table path remains the foundation for the newer schema objects. Recent hardening closes several places where PostgreSQL-specific state previously disappeared.
 
-### Query
+### `NOT VALID` constraints
 
-The Postgres view query is `viewsQuery` in `sql/postgres/inspect.go`.
-
-It reads from Postgres catalogs and returns:
-
-- schema name
-- view name
-- normalized view definition from `pg_get_viewdef`
-- optional comment
-- optional `reloptions`
-
-The query currently targets ordinary views with:
-
-```sql
-c.relkind = 'v'
-```
-
-That intentionally excludes materialized views, which use `relkind = 'm'`.
-
-The query also excludes extension-owned views by checking `pg_depend`, matching the existing Atlas pattern for avoiding objects managed by extensions.
-
-After views are loaded, Atlas queries `information_schema.columns`/`pg_attribute` for the view names and populates `View.Columns` using the same type parsing path used for table columns.
-
-### Conversion
-
-Rows are converted like this:
-
-```go
-v := schema.NewView(name, def)
-s.AddViews(v)
-if comment.Valid {
-    v.SetComment(comment.String)
-}
-if options.Valid {
-    v.AddAttrs(&postgres.ViewOptions{...})
-}
-```
-
-The result is a populated `schema.View` under the correct `schema.Schema`, including definition, comment, view options, and column metadata.
-
-## Diff Flow
-
-Diffing compares desired and current schemas and returns `schema.Change` values.
-
-Relevant files:
-
-- `sql/schema/migrate.go`
-- `sql/internal/sqlx/diff.go`
-- `sql/postgres/diff_test.go`
-
-### Change Types
-
-The generic schema change model now has:
-
-```go
-type AddView struct {
-    V *View
-}
-
-type DropView struct {
-    V *View
-}
-
-type ModifyView struct {
-    From *View
-    To   *View
-}
-
-type RenameView struct {
-    From *View
-    To   *View
-}
-```
-
-These are first-class `schema.Change` implementations.
-
-### Schema Diff
-
-`sql/internal/sqlx/diff.go` compares `Schema.Views` alongside `Schema.Tables`.
-
-Behavior:
-
-- View exists only in desired schema: emit `schema.AddView`.
-- View exists only in current schema: emit `schema.DropView`.
-- View exists in both and definition changed: emit `schema.ModifyView`.
-- View exists in both and attributes changed: emit `schema.ModifyView`.
-- View exists in both and definition is equivalent: emit no change.
-
-The definition comparison uses `BodyDefChanged`, which is the same style of body comparison used for database objects where whitespace and formatting can vary.
-
-Current view diff does not yet detect renames automatically. `RenameView` exists so a caller can plan it explicitly, but the generic diff currently treats rename as drop plus add.
-
-### Add View Helper
-
-Creating a new schema also emits view creation changes:
-
-```go
-func addViewChange(v *schema.View) []schema.Change {
-    return []schema.Change{&schema.AddView{V: v}}
-}
-```
-
-This keeps new schemas, dev normalization, and regular schema diffs aligned.
-
-## Migration Planning Flow
-
-Migration planning converts `schema.Change` values into executable SQL statements.
-
-Relevant files:
-
-- `sql/internal/sqlx/plan.go`
-- `sql/postgres/migrate.go`
-- `sql/postgres/migrate_test.go`
-
-### Scope Checks
-
-`sql/internal/sqlx/plan.go` now recognizes:
-
-- `schema.AddView`
-- `schema.ModifyView`
-- `schema.DropView`
-
-This matters for checks that determine whether a planned migration is in scope for the requested schema.
-
-### Postgres State Planner
-
-`sql/postgres/migrate.go` handles view changes in `state.plan`:
-
-```go
-case *schema.AddView:
-    s.addView(c)
-case *schema.ModifyView:
-    s.modifyView(c)
-case *schema.RenameView:
-    s.renameView(c)
-case *schema.DropView:
-    s.dropView(c)
-```
-
-### Generated SQL
-
-Create:
-
-```sql
-CREATE VIEW "public"."active_users" AS SELECT * FROM users WHERE active
-```
-
-Drop:
-
-```sql
-DROP VIEW "public"."active_users"
-```
-
-Modify:
-
-```sql
-CREATE OR REPLACE VIEW "public"."active_users" AS SELECT * FROM users WHERE active
-```
-
-Create with options:
-
-```sql
-CREATE VIEW "public"."active_users" WITH (security_barrier = true, check_option = local) AS SELECT * FROM users WHERE active
-```
-
-Rename:
-
-```sql
-ALTER VIEW "public"."old_name" RENAME TO "new_name"
-```
-
-### Reversibility
-
-For create/drop/modify operations, the planner adds reverse SQL when enough information exists:
-
-- Add view reverse: `DROP VIEW ...`
-- Drop view reverse: `CREATE VIEW ... AS ...`
-- Modify view reverse: `CREATE OR REPLACE VIEW ... AS <old definition>`
-- Rename view reverse: rename back to the original name
-
-This follows the same pattern used by other Postgres migration changes.
-
-## SQLSpec and HCL Flow
-
-SQLSpec/HCL is the path between Atlas schema objects and HCL files.
-
-Relevant files:
-
-- `sql/sqlspec/sqlspec.go`
-- `sql/internal/specutil/convert.go`
-- `sql/internal/specutil/spec.go`
-- `sql/postgres/sqlspec.go`
-- `sql/postgres/driver.go`
-- `sql/postgres/sqlspec_test.go`
-
-### HCL Shape
-
-Views are represented as top-level schema objects:
+Foreign keys and check constraints preserve `NOT VALID` through inspection, the schema model, HCL, diffing, and migration planning. The following HCL samples are focused excerpts; referenced resources are omitted when they are not relevant to the behavior being illustrated.
 
 ```hcl
-schema "public" {}
+table "orders" {
+  schema = schema.public
 
-view "active_users" {
-  schema     = schema.public
-  as         = "SELECT id FROM users WHERE active"
-  comment    = "active users"
-  security_barrier = true
-  security_invoker = true
-  check_option     = "local"
-  depends_on = [table.users]
+  column "customer_id" {
+    type = int
+  }
+
+  foreign_key "orders_customer_fk" {
+    columns     = [column.customer_id]
+    ref_columns = [table.customers.column.id]
+    not_valid   = true
+  }
+
+  check "positive_customer" {
+    expr      = "customer_id > 0"
+    not_valid = true
+  }
 }
 ```
 
-For multi-line definitions, the serializer can emit an indented heredoc:
+The transition rules are:
+
+| Current | Desired | Planned behavior |
+| --- | --- | --- |
+| Missing | `NOT VALID` | `ADD CONSTRAINT ... NOT VALID` |
+| `NOT VALID` | Valid | `VALIDATE CONSTRAINT` |
+| Valid | `NOT VALID` | Drop and recreate with `NOT VALID` |
+
+Validation is intentionally irreversible in a migration plan: PostgreSQL has no operation that turns a validated constraint back into an unvalidated one.
+
+Table-level checks that reference no specific column remain attached to the table. Inspection does not require a non-empty constrained-column list.
+
+### Generated columns
+
+Generated expressions use `schema.GeneratedExpr.Type` to distinguish `STORED` and `VIRTUAL`.
+
+```hcl
+column "total" {
+  type = int
+  as {
+    expr = "price * quantity"
+    type = VIRTUAL
+  }
+}
+```
+
+`VIRTUAL` requires PostgreSQL 18. Planning it against an older connected server returns a descriptive error. Generated-expression or generated-kind changes follow the existing conservative column-change rules; callers should expect drop/add when PostgreSQL cannot alter the property safely.
+
+### Index details
+
+The driver preserves PostgreSQL index state including:
+
+- access method and operator classes;
+- expressions, sort direction, and non-default null ordering;
+- partial-index predicates;
+- included non-key columns;
+- `NULLS NOT DISTINCT`;
+- BRIN `pages_per_range` and `autosummarize` storage parameters;
+- comments and constraint-backed index identity.
+
+In HCL, BRIN automatic summarization is represented as `auto_summarize = true`. PostgreSQL's catalog spelling remains an implementation detail.
+
+## Ordinary views
+
+Ordinary views use `schema.View`. Inspection captures the canonical definition, columns, comments, and dependencies. PostgreSQL-native options are represented by `ViewOptions`:
 
 ```hcl
 view "active_users" {
-  schema = schema.public
-  as = <<-SQL
-    SELECT id
-    FROM users
-    WHERE active
-    SQL
-}
-```
+  schema            = schema.public
+  as                = "SELECT id FROM users WHERE active"
+  security_barrier  = true
+  security_invoker  = true
+  check_option      = "local"
+  comment           = "active accounts"
+  depends_on        = [table.users]
 
-### SQLSpec Model
-
-`sql/sqlspec/sqlspec.go` now defines:
-
-```go
-type View struct {
-    Name      string
-    Qualifier string
-    Schema    *schemahcl.Ref
-    As        cty.Value
-    schemahcl.DefaultExtension
-    Range *hcl.Range
-}
-```
-
-It implements the same schema-object interface as tables and sequences:
-
-- `Label()`
-- `QualifierLabel()`
-- `SetQualifier(q)`
-- `SchemaRef()`
-
-This allows the existing `specutil.QualifyObjects` helper to qualify duplicate view names across schemas.
-
-### Registering HCL Resource
-
-The view resource is registered globally:
-
-```go
-schemahcl.Register("view", &View{})
-```
-
-This allows HCL evaluation to decode `view` blocks into `sqlspec.View`.
-
-### Common Spec Utility Support
-
-`sql/internal/specutil` now carries views through the shared conversion layer.
-
-`ScanDoc` includes:
-
-```go
-Views []*sqlspec.View
-```
-
-`ScanFuncs` includes:
-
-```go
-View ConvertViewFunc
-```
-
-`SchemaFuncs` includes:
-
-```go
-View ViewSpecFunc
-```
-
-This is important because Postgres, MySQL, SQLite, and future drivers all route through shared SQLSpec helpers. Without this shared support, adding `viewSpec` only in Postgres would not be enough.
-
-### HCL to Schema
-
-`specutil.Scan` now iterates over `doc.Views`.
-
-For each `sqlspec.View`:
-
-1. Resolve the `schema = schema.<name>` reference.
-2. Find the matching `schema.Schema`.
-3. Convert the spec with the driver-provided `View` converter.
-4. Attach it using `s.AddViews(v)`.
-5. Parse optional `depends_on`.
-
-The common converter is:
-
-```go
-func View(spec *sqlspec.View, parent *schema.Schema) (*schema.View, error)
-```
-
-It validates that `as` exists and is a string value, then creates:
-
-```go
-schema.NewView(spec.Name, spec.As.AsString()).SetSchema(parent)
-```
-
-It also carries over:
-
-- source position
-- `comment`
-
-### Schema to HCL
-
-`specutil.FromSchema` now calls the driver-provided view spec function for every `s.Views`.
-
-The common helper:
-
-```go
-func FromView(v *schema.View) (*sqlspec.View, error)
-```
-
-converts:
-
-- `schema.View.Name` to `view "<name>"`
-- `schema.View.Def` to `as`
-- `schema.Comment` to `comment`
-- `postgres.ViewOptions` to `security_barrier`, `security_invoker`, and `check_option`
-- `schema.View.Deps` to `depends_on`
-
-### Postgres Wiring
-
-`sql/postgres/driver.go` wires the Postgres driver into shared SQLSpec conversion:
-
-```go
-specFuncs = &specutil.SchemaFuncs{
-    Table: tableSpec,
-    View:  viewSpec,
-}
-
-scanFuncs = &specutil.ScanFuncs{
-    Table: convertTable,
-    View:  convertView,
-}
-```
-
-`sql/postgres/sqlspec.go` provides the thin Postgres wrappers:
-
-```go
-func convertView(spec *sqlspec.View, parent *schema.Schema) (*schema.View, error) {
-    return specutil.View(spec, parent)
-}
-
-func viewSpec(v *schema.View) (*sqlspec.View, error) {
-    return specutil.FromView(v)
-}
-```
-
-The wrappers add Postgres-specific view options on top of the shared SQLSpec view conversion.
-
-## Dev Database Normalization
-
-Relevant file:
-
-- `sql/internal/sqlx/dev.go`
-
-Dev normalization now emits `AddView` changes after tables.
-
-This matters because Atlas often normalizes desired state by applying it to a dev database, inspecting it back, and comparing the normalized result. Without creating views in the dev database, desired HCL containing views would lose those views during normalization.
-
-The order is important:
-
-1. Create schemas.
-2. Create tables.
-3. Create views.
-
-Views usually depend on tables, so creating tables first keeps the simple path correct.
-
-## Exclude Flow
-
-Relevant file:
-
-- `sql/schema/exclude.go`
-
-Views can now be excluded like schema objects.
-
-The exclude type is:
-
-```go
-typeV = "view"
-```
-
-This lets exclude patterns remove matching views from inspected schemas and realms.
-
-Example intent:
-
-```go
-schema.ExcludeSchema(s, []string{"*.some_view"})
-```
-
-The exact matching behavior follows the existing Atlas exclude pattern implementation.
-
-## Dependency Handling
-
-Views support explicit HCL dependencies through `depends_on`.
-
-Example:
-
-```hcl
-table "users" {
-  schema = schema.public
   column "id" {
     type = int
   }
 }
-
-view "active_users" {
-  schema     = schema.public
-  as         = "SELECT id FROM users WHERE active"
-  depends_on = [table.users]
-}
 ```
 
-During scan:
+Body comparison uses `sqlx.BodyDefChanged` and trims PostgreSQL's harmless view-definition suffixes. Column compatibility determines whether `CREATE OR REPLACE VIEW` is safe. When a change requires destructive replacement, the planner expands it into visible drop and add changes before dependency sorting.
 
-- `depends_on` references are parsed as HCL references.
-- Table references resolve through the existing table lookup path.
-- View references resolve through the new view lookup path.
-- Resolved objects are added to `View.Deps`.
+Generic diffing does not infer view renames. A name change is conservatively treated as drop and add unless a caller supplies `schema.RenameView` explicitly.
 
-During marshal:
+## Materialized views
 
-- `View.Deps` is emitted back as `depends_on`.
-- Duplicate object names across schemas are qualified where needed.
-
-Database inspection now infers catalog-backed dependencies from Postgres and appends them to `View.Deps`, `Function.Deps`, and `Trigger.Deps` when the referenced objects were included in the inspected realm.
-
-The dependency sources are:
-
-- views: `pg_rewrite` plus `pg_depend`
-- functions: `pg_depend` references to known types and functions
-- triggers: direct `pg_trigger.tgrelid` and `pg_trigger.tgfoid`
-
-The planner sorts declared and inferred dependencies:
-
-- `AddView` waits for its declared table/view/object dependencies.
-- `AddObject` waits for driver-specific object dependencies such as function type/function deps.
-- `AddTrigger` waits for its table and function.
-- `DropTable` waits for declared dependent `DropView` changes.
-- `DropObject` waits for dependent views, functions, and triggers to be dropped or modified first.
-- `DropView` chains are ordered when one view declares a dependency on another.
-- `DropSchema` waits for views in that schema to be dropped.
-
-This is intentionally catalog-backed, not SQL-body parsing. If a function uses dynamic SQL or otherwise references objects Postgres does not expose through `pg_depend`, model it explicitly with HCL `depends_on`.
-
-## Tests
-
-The implementation is covered in these areas:
-
-- `sql/postgres/inspect_test.go`
-  - Verifies that inspection populates views, columns, options, functions, triggers, and inferred dependencies.
-- `sql/postgres/diff_test.go`
-  - Verifies add, drop, and modify view diff changes.
-- `sql/postgres/migrate_test.go`
-  - Verifies SQL planning for add, modify, drop, and rename view changes.
-- `sql/postgres/sqlspec_test.go`
-  - Verifies HCL to schema and schema to HCL view round trips.
-- `sql/internal/sqlx/plan_test.go`
-  - Verifies view and driver-object dependency sorting for add/drop changes.
-
-Commands used for verification:
-
-```sh
-GOCACHE=/private/tmp/atlas-gocache go test ./sql/schema ./sql/internal/sqlx ./sql/internal/specutil ./sql/postgres
-GOCACHE=/private/tmp/atlas-gocache go test ./sql/...
-```
-
-Both passed after the view support changes.
-
-## End-to-End Example
-
-Given HCL:
-
-```hcl
-schema "public" {}
-
-table "users" {
-  schema = schema.public
-  column "id" {
-    type = int
-  }
-  column "active" {
-    type = bool
-  }
-}
-
-view "active_users" {
-  schema     = schema.public
-  as         = "SELECT id FROM users WHERE active"
-  depends_on = [table.users]
-}
-```
-
-The flow is:
-
-1. `schemahcl` decodes `view "active_users"` into `sqlspec.View`.
-2. `specutil.Scan` resolves `schema.public`.
-3. Postgres `convertView` calls `specutil.View`.
-4. A `schema.View` is added to `schema.Schema.Views`.
-5. Diff compares current and desired views.
-6. If the view is missing, diff emits `schema.AddView`.
-7. Postgres planner converts that to:
-
-```sql
-CREATE VIEW "public"."active_users" AS SELECT id FROM users WHERE active
-```
-
-If the database already has the view but with a different definition, diff emits `schema.ModifyView`, and the planner emits:
-
-```sql
-CREATE OR REPLACE VIEW "public"."active_users" AS SELECT id FROM users WHERE active
-```
-
-## Design Notes
-
-The implementation intentionally uses `schema.View` directly instead of routing views through generic `schema.Object` changes.
-
-Reason:
-
-- Views are already a core schema concept.
-- Tables and views both live directly under `schema.Schema`.
-- First-class changes are easier to diff, plan, test, and reason about.
-- Postgres has native DDL operations for views, so explicit change types map cleanly to SQL.
-
-Generic `AddObject`-style handling remains useful for extension-specific or driver-specific objects, but ordinary views are common enough to deserve first-class support.
-
-## Function Support
-
-Functions are implemented as Postgres-specific schema objects, not as a global `schema.Function` type.
-
-The object model is:
-
-```go
-type Function struct {
-    schema.Object
-    Name            string
-    Schema          *schema.Schema
-    Args            string
-    Returns         string
-    Lang            string
-    Body            string
-    Volatility      string
-    SecurityDefiner bool
-    Strict          bool
-    Cost            *float64
-    Rows            *float64
-    Parallel        string
-    Set             []FunctionSet
-    Attrs           []schema.Attr
-    Deps            []schema.Object
-}
-
-type FunctionSet struct {
-    Name  string
-    Value string
-}
-```
-
-The key design choice is that function arguments are stored as a raw Postgres identity argument string, for example:
-
-```text
-n integer
-```
-
-or:
-
-```text
-integer, text
-```
-
-This avoids writing a brittle SQL argument parser and gives Postgres exactly the signature it needs for `DROP FUNCTION`.
-
-### Function Inspect Flow
-
-Functions are inspected when `schema.InspectFuncs` is enabled.
-
-`InspectSchema` and `InspectRealm` both call the Postgres function inspector. The query reads from:
-
-- `pg_proc`
-- `pg_namespace`
-- `pg_language`
-- `pg_depend`
-
-It returns:
-
-- schema
-- function name
-- identity arguments from `pg_get_function_identity_arguments`
-- result type from `pg_get_function_result`
-- language
-- body from `prosrc`
-- volatility
-- strict flag
-- security definer flag
-- cost from `pg_proc.procost`
-- rows from `pg_proc.prorows`
-- whether the function returns a set, used to suppress default `ROWS`
-- parallel safety from `pg_proc.proparallel`
-- local configuration from `pg_proc.proconfig`
-- comment
-
-Only ordinary functions are included:
-
-```sql
-p.prokind = 'f'
-```
-
-Procedures and aggregates are intentionally excluded for now.
-
-Extension-owned functions are excluded using `pg_depend.deptype = 'e'`, matching the existing extension-owned object filtering pattern.
-
-### Function Diff Flow
-
-Functions are diffed as schema objects.
-
-The identity key is:
-
-```go
-name + args
-```
-
-If name or identity arguments change, Atlas treats it as drop plus add.
-
-If the identity is the same, Atlas emits `schema.ModifyObject` when any of these change:
-
-- return type
-- language
-- volatility
-- security definer flag
-- strict flag
-- cost
-- rows
-- parallel safety
-- local SET clauses
-- comment attrs
-- function body, using `BodyDefChanged`
-
-### Function Migration Flow
-
-Add:
-
-```sql
-CREATE FUNCTION "public"."add_one" (n integer) RETURNS SETOF integer LANGUAGE "sql" IMMUTABLE STRICT PARALLEL SAFE COST 500 ROWS 50 SET search_path = 'public' AS 'SELECT n + 1'
-```
-
-Modify:
-
-```sql
-CREATE OR REPLACE FUNCTION "public"."add_one" (n integer) RETURNS integer LANGUAGE "sql" STABLE AS 'SELECT n + 1'
-```
-
-Drop:
-
-```sql
-DROP FUNCTION "public"."add_one" (n integer)
-```
-
-Comments:
-
-```sql
-COMMENT ON FUNCTION "public"."add_one" (n integer) IS 'adds one'
-```
-
-### Function HCL Shape
-
-```hcl
-schema "public" {}
-
-function "add_one" {
-  schema     = schema.public
-  args       = "n integer"
-  returns    = "SETOF integer"
-  language   = "sql"
-  as         = "SELECT n + 1"
-  volatility = "immutable"
-  strict     = true
-  cost       = 500
-  rows       = 50
-  parallel   = "safe"
-  comment    = "adds one"
-  set "search_path" {
-    value = "public"
-  }
-}
-```
-
-The `args` field is intentionally raw Postgres function identity syntax. This keeps the first implementation small and accurate for `CREATE FUNCTION` and `DROP FUNCTION`.
-
-The driver suppresses Postgres defaults during inspection/HCL conversion:
-
-- default `COST` is `100`, except C/internal language functions where it is `1`
-- default `ROWS` is `1000`, and only matters for set-returning functions
-- default `PARALLEL` is `UNSAFE`
-
-That keeps generated HCL from filling up with default noise while still preserving non-default behavior.
-
-## Sequence Support
-
-Standalone sequences are implemented as Postgres-specific schema objects, not as a global `schema.Sequence` type.
-
-The object model reuses the existing Postgres `Sequence` struct:
-
-```go
-type Sequence struct {
-    schema.Object
-    Name      string
-    Schema    *schema.Schema
-    Type      schema.Type
-    Start     int64
-    Increment int64
-    Last      int64
-    Cache     int64
-    Min, Max  *int64
-    Cycle     bool
-    Attrs     []schema.Attr
-}
-```
-
-The same struct is still used for identity/serial internals. Standalone sequence management uses the `Name`, `Schema`, `Type`, `Start`, `Increment`, `Min`, `Max`, `Cache`, `Cycle`, and `Attrs` fields.
-
-### Sequence Inspection
-
-Standalone sequences are inspected when `schema.InspectObjects` is enabled.
-
-The query reads from:
-
-- `pg_class`
-- `pg_namespace`
-- `pg_sequence`
-- `pg_depend`
-
-It includes only `pg_class.relkind = 'S'`.
-
-It excludes:
-
-- extension-owned sequences through `pg_depend.deptype = 'e'`
-- serial and identity-owned sequences through `pg_depend.deptype IN ('a', 'i')`
-
-That means table-owned implementation details do not appear as standalone managed objects.
-
-### Sequence Diff Flow
-
-Sequences are diffed as schema objects.
-
-Identity key:
-
-```go
-name
-```
-
-Within a schema, Atlas emits:
-
-- `schema.AddObject` when the sequence exists only in desired state
-- `schema.DropObject` when the sequence exists only in current state
-- `schema.ModifyObject` when sequence options or comments changed
-
-Diffing is default-aware. For example, omitted HCL defaults compare equal to inspected Postgres defaults:
-
-- type: `bigint`
-- start: `1`
-- increment: `1`
-- cache: `1`
-- min/max: Postgres defaults for the sequence type and direction
-- cycle: `false`
-
-### Sequence Migration Flow
-
-Create:
-
-```sql
-CREATE SEQUENCE "public"."order_seq" AS integer START WITH 10 INCREMENT BY 5 MINVALUE 2 MAXVALUE 100 CACHE 3 CYCLE
-```
-
-Modify:
-
-```sql
-ALTER SEQUENCE "public"."order_seq" START WITH 20 INCREMENT BY 2
-```
-
-Drop:
-
-```sql
-DROP SEQUENCE "public"."order_seq"
-```
-
-Comments:
-
-```sql
-COMMENT ON SEQUENCE "public"."order_seq" IS 'order numbers'
-```
-
-### Sequence HCL Shape
-
-```hcl
-schema "public" {}
-
-sequence "order_seq" {
-  schema    = schema.public
-  type      = "integer"
-  start     = 10
-  increment = 5
-  min       = 2
-  max       = 100
-  cache     = 3
-  cycle     = true
-  comment   = "order numbers"
-}
-```
-
-The `type` field is intentionally a string for sequences. Postgres only accepts sequence data types such as `smallint`, `integer`, and `bigint`; conversion still parses this string into a Postgres `schema.Type` internally.
-
-## Domain Support
-
-Domains are modeled as Postgres-specific schema objects using the existing `DomainType` model.
-
-The core model is:
-
-```go
-type DomainType struct {
-    Type    schema.Type
-    T       string
-    Schema  *schema.Schema
-    Null    bool
-    Default schema.Expr
-    Checks  []*schema.Check
-    Attrs   []schema.Attr
-    Deps    []schema.Object
-}
-```
-
-### Domain Inspection
-
-Domain inspection is wired through `schema.InspectTypes`.
-
-The query reads:
-
-- `pg_type` for domain identity, base type, nullability, and default
-- `pg_namespace` for schema ownership
-- `pg_constraint` for domain check constraints
-- `pg_depend` to skip extension-owned domains
-- `obj_description` for comments
-
-Inspection captures:
-
-- domain name and schema
-- base type from `format_type(t.typbasetype, t.typtypmod)`
-- `NOT NULL` as `Null: false`
-- default expression from `pg_get_expr(t.typdefaultbin, 0)`
-- check constraints from `pg_constraint`
-- comments
-- dependencies on object-backed base types such as enums/domains/composites
-
-### Domain Diff Flow
-
-Domains are diffed as schema objects.
-
-Behavior:
-
-- domain exists only in desired state: `schema.AddObject`
-- domain exists only in current state: `schema.DropObject`
-- domain exists in both but default, nullability, checks, comments, or base type changed: `schema.ModifyObject`
-
-Base-type changes are detected, but migration planning rejects them instead of silently dropping and recreating the domain. That is intentional because an existing domain can be used by table columns and functions.
-
-### Domain Migration Flow
-
-Create:
-
-```sql
-CREATE DOMAIN "public"."email" AS text DEFAULT 'unknown' NOT NULL CONSTRAINT "email_check" CHECK (VALUE LIKE '%@%')
-```
-
-Modify default:
-
-```sql
-ALTER DOMAIN "public"."email" SET DEFAULT 'unknown'
-ALTER DOMAIN "public"."email" DROP DEFAULT
-```
-
-Modify nullability:
-
-```sql
-ALTER DOMAIN "public"."email" SET NOT NULL
-ALTER DOMAIN "public"."email" DROP NOT NULL
-```
-
-Modify checks:
-
-```sql
-ALTER DOMAIN "public"."email" ADD CONSTRAINT "email_check" CHECK (VALUE LIKE '%@%')
-ALTER DOMAIN "public"."email" DROP CONSTRAINT "email_check"
-```
-
-Drop:
-
-```sql
-DROP DOMAIN "public"."email"
-```
-
-Comments:
-
-```sql
-COMMENT ON DOMAIN "public"."email" IS 'email domain'
-```
-
-### Domain HCL Shape
-
-```hcl
-schema "public" {}
-
-domain "email" {
-  schema  = schema.public
-  type    = text
-  null    = false
-  default = "'unknown'"
-  comment = "email domain"
-
-  check "email_check" {
-    expr = "VALUE LIKE '%@%'"
-  }
-}
-```
-
-`domain.type` is registered with the Postgres type registry, so ordinary type expressions such as `text`, `integer`, and `varchar(255)` can be used directly.
-
-If `null` is omitted in HCL, the domain follows the Postgres default and remains nullable.
-
-### Domain Dependency Ordering
-
-Domains participate in object dependency ordering.
-
-Create order:
-
-1. domain
-2. table column using the domain
-3. function that declares the domain as a dependency
-
-Drop order is reversed where dependencies require it.
-
-## Materialized View Support
-
-Materialized views are modeled as Postgres-specific schema objects, not as ordinary `schema.View` values.
-
-Reason:
-
-- ordinary views do not own indexes
-- Postgres materialized views can own indexes
-- `schema.Index` is table-shaped, so the Postgres driver uses an internal table carrier for matview indexes without changing the core schema API
-
-The core model is:
+Materialized views are PostgreSQL-specific schema objects because, unlike ordinary views, they own indexes.
 
 ```go
 type MaterializedView struct {
@@ -1144,304 +213,301 @@ type MaterializedView struct {
 }
 ```
 
-### Materialized View Inspection
+Inspection reads materialized-view columns from `pg_attribute`, not `information_schema.columns`, because PostgreSQL does not expose materialized views there. Column comparison uses parsed type and nullability rather than raw catalog spelling.
 
-Materialized view inspection is wired through `schema.InspectViews`.
+The physical and population options are grouped in `MaterializedViewOptions`:
 
-Inspection reads:
-
-- `pg_class` with `relkind = 'm'`
-- `pg_namespace`
-- `pg_get_viewdef`
-- `obj_description`
-- existing column inspection for matview columns
-- existing index inspection for matview indexes
-- `pg_depend`/`pg_rewrite` for dependencies
-
-Extension-owned materialized views are skipped through the same `pg_depend deptype = 'e'` pattern used for views and tables.
-
-### Materialized View Diff Flow
-
-Materialized views are diffed as schema objects.
-
-Behavior:
-
-- exists only in desired state: `schema.AddObject`
-- exists only in current state: `schema.DropObject`
-- definition, columns, indexes, or comments changed: `schema.ModifyObject`
-
-Index-only changes are planned as index DDL. Definition changes are planned as drop plus create because Postgres does not support `CREATE OR REPLACE MATERIALIZED VIEW`.
-
-### Materialized View Migration Flow
-
-Create:
-
-```sql
-CREATE MATERIALIZED VIEW "public"."active_mv" AS SELECT id FROM users WHERE active
-```
-
-Create index:
-
-```sql
-CREATE INDEX "active_mv_id_idx" ON "public"."active_mv" ("id")
-```
-
-Drop:
-
-```sql
-DROP MATERIALIZED VIEW "public"."active_mv"
-```
-
-Comments:
-
-```sql
-COMMENT ON MATERIALIZED VIEW "public"."active_mv" IS 'active snapshot'
-```
-
-Refresh behavior is intentionally not part of schema migration in this pass. Atlas should not assume whether a matview should be refreshed immediately, concurrently, manually, or by application orchestration.
-
-### Materialized View HCL Shape
+- `Unpopulated`, corresponding to `WITH NO DATA`;
+- `AccessMethod`, corresponding to `USING` on PostgreSQL 12+;
+- `Tablespace`;
+- `StorageParams`, corresponding to `WITH (...)`.
 
 ```hcl
-schema "public" {}
-
-table "users" {
-  schema = schema.public
-  column "id" {
-    type = int
-  }
-}
-
-materialized_view "active_mv" {
-  schema     = schema.public
-  as         = "SELECT id FROM users WHERE active"
-  comment    = "active snapshot"
-  depends_on = [table.users]
+materialized_view "active_users_mv" {
+  schema         = schema.public
+  as             = "SELECT id FROM users WHERE active"
+  unpopulated    = true
+  access_method  = "heap"
+  tablespace     = "fastspace"
+  storage_params = ["fillfactor=80"]
+  comment        = "refreshable active-user snapshot"
+  depends_on     = [table.users]
 
   column "id" {
     type = int
   }
 
-  index "active_mv_id_idx" {
+  index "active_users_mv_id_idx" {
     columns = [column.id]
   }
 }
 ```
 
-### Materialized View Dependency Ordering
+An omitted access method compares equal to the connected server's `default_table_access_method`. This prevents a materialized view inspected with an explicit catalog access method from drifting against equivalent HCL that relies on the server default.
 
-Create order is dependency-aware:
+Index-only changes use index DDL. Definition, column, or physical-option changes require drop and recreate because PostgreSQL has no `CREATE OR REPLACE MATERIALIZED VIEW`. Replacement is expanded before sorting so dependents are removed first and restored afterward.
 
-1. referenced tables/views/functions/materialized views
-2. materialized view
-3. materialized view indexes
+The driver models whether the view is populated at creation, but it does not model ongoing refresh policy. It will not guess whether an application wants `REFRESH`, `CONCURRENTLY`, scheduled refresh, or manual orchestration.
 
-Drop order is reversed where dependencies require it.
+## Functions
 
-## Trigger Support
-
-Triggers are modeled as table-owned schema elements and top-level HCL resources.
-
-The core model is:
-
-```go
-type Trigger struct {
-    Name       string
-    Table      *Table
-    Def        string
-    ActionTime string
-    Events     []string
-    ForEach    string
-    When       string
-    Func       Object
-    Args       []string
-    Attrs      []Attr
-    Deps       []Object
-}
-```
-
-`Table.Triggers` is the source of truth. The top-level HCL block only exists to keep trigger definitions readable and to let the trigger reference both its table and function.
-
-### Trigger Inspection
-
-Postgres trigger inspection is wired through `schema.InspectTriggers`.
-
-The query reads:
-
-- `pg_trigger`
-- `pg_class`
-- `pg_namespace`
-- `pg_proc`
-
-It skips internal triggers with `NOT t.tgisinternal` and skips extension-owned triggers through `pg_depend`.
-
-Inspection captures:
-
-- trigger name
-- parent table
-- `tgtype` decoded into timing, events, and row/statement scope
-- trigger function
-- `TG_ARGV` arguments from `tgargs`
-- optional `WHEN` clause
-- full trigger definition from `pg_get_triggerdef(t.oid, false)`
-- trigger comment
-- non-default trigger enabled mode
-
-### Trigger Diffing
-
-Trigger diffing happens inside table diffing because trigger identity is table-local.
-
-Behavior:
-
-- trigger exists only in desired table: `schema.AddTrigger`
-- trigger exists only in current table: `schema.DropTrigger`
-- trigger exists in both but definition or metadata changed: `schema.ModifyTrigger`
-
-Rename inference is not implemented. A renamed trigger is treated as drop plus add unless a caller explicitly uses `schema.RenameTrigger`.
-
-### Trigger Migration Planning
-
-Postgres does not support `CREATE OR REPLACE TRIGGER`.
-
-Trigger modification is planned as:
-
-```sql
-DROP TRIGGER "touch" ON "public"."users";
-CREATE TRIGGER "touch" BEFORE UPDATE ON "public"."users" FOR EACH ROW EXECUTE FUNCTION "public"."touch_user" ();
-```
-
-Create order is dependency-aware:
-
-1. table
-2. function
-3. trigger
-
-Drop order is reversed where needed:
-
-1. trigger
-2. function/table
-
-### Trigger HCL Shape
+Ordinary PostgreSQL functions are schema objects identified by schema, name, and identity argument string. The raw `args` representation is intentional: it matches the syntax needed by both `CREATE FUNCTION` and `DROP FUNCTION` without introducing a partial PostgreSQL argument parser.
 
 ```hcl
-schema "public" {}
+function "add_one" {
+  schema           = schema.public
+  args             = "n integer"
+  returns          = "integer"
+  language         = "sql"
+  as               = "SELECT n + 1"
+  volatility       = "immutable"
+  strict           = true
+  security_definer = false
+  cost             = 500
+  parallel         = "safe"
+  comment          = "adds one"
 
-table "users" {
-  schema = schema.public
-  column "id" {
-    type = int
+  set "search_path" {
+    value = "public"
   }
-}
-
-function "touch_user" {
-  schema   = schema.public
-  returns  = "trigger"
-  language = "plpgsql"
-  as       = "BEGIN RETURN NEW; END"
-}
-
-trigger "touch" {
-  on      = table.users
-  timing  = "before"
-  events  = ["update"]
-  each    = "row"
-  execute = function.touch_user
-  args    = ["updated_at"]
-  when    = "OLD.updated_at IS DISTINCT FROM NEW.updated_at"
-  comment = "touch timestamp"
 }
 ```
 
-The field is named `each` instead of `for_each` because `for_each` is reserved by `schemahcl`.
+Inspection and round-trip conversion preserve:
 
-## Current Limitations and Follow-Ups
+- arguments and return type;
+- language and body;
+- volatility;
+- strict and security-definer flags;
+- non-default cost and rows estimates;
+- non-default parallel safety;
+- local `SET` clauses;
+- comments and catalog dependencies.
 
-### Materialized Views
+PostgreSQL defaults are normalized away: cost `100` for most languages (`1` for C/internal), rows `1000` for set-returning functions, and parallel `UNSAFE`. This keeps inspected HCL stable and avoids false changes.
 
-Materialized views now cover ordinary DDL, comments, columns, indexes, inspection, diffing, migration planning, HCL, and dependency ordering.
+Only `pg_proc.prokind = 'f'` is managed on PostgreSQL 11+. PostgreSQL 10 uses equivalent legacy catalog flags. Procedures, aggregates, and window-function internals are excluded.
 
-Still not modeled:
+PostgreSQL 14 introduced SQL-standard function bodies stored in `prosqlbody`. The current `Function` model emits quoted `AS` bodies and cannot faithfully reproduce that representation. Inspection therefore returns an explicit unsupported error instead of silently rewriting the function.
 
-- refresh policy
-- `WITH [NO] DATA`
-- storage parameters and tablespace
-- ownership and privileges
-- rename inference
+Most modifications use `CREATE OR REPLACE FUNCTION`. A return-type change requires drop and create and is expanded before dependency sorting so dependent objects are handled in the correct order.
 
-### View Attributes
+## Standalone sequences
 
-Native view options are modeled for ordinary views:
+Standalone sequences use the PostgreSQL `Sequence` object. Inspection includes only `pg_class.relkind = 'S'` sequences that are neither extension-owned nor owned by serial/identity columns.
 
-- `security_barrier`
-- `security_invoker`
-- `check_option`
+```hcl
+sequence "order_seq" {
+  schema    = schema.public
+  type      = "integer"
+  start     = 10
+  increment = 5
+  min       = 2
+  max       = 100
+  cache     = 3
+  cycle     = true
+  comment   = "order numbers"
+}
+```
 
-Other future view attributes, if needed, should follow the same path: inspect, schema attr, diff, SQLSpec, migration planning, and tests.
+Diffing is default-aware for type, start, increment, cache, bounds, and cycle. The current runtime value (`last_value`) is operational data, not desired schema state, and is not migrated.
 
-### Dependency Inference
+## Domains and user-defined types
 
-Inspected objects populate dependencies from Postgres catalogs where the relationship is directly exposed:
+Domains preserve schema, base type, nullability, default expression, check constraints, collation, comments, and dependencies on object-backed types.
 
-- views/materialized views to tables/views/materialized views/functions through `pg_rewrite` and `pg_depend`
-- functions to known types/functions through `pg_depend`
-- triggers to their table and execute function through `pg_trigger`
+```hcl
+domain "email" {
+  schema  = schema.public
+  type    = text
+  null    = false
+  default = "'unknown'"
+  collate = "C"
+  comment = "validated email address"
 
-Dependencies are only linked when the referenced object exists in the inspected realm. References to system objects, extension internals, uninspected schemas, or unsupported object types are skipped.
+  check "email_format" {
+    expr = "VALUE LIKE '%@%'"
+  }
+}
+```
 
-This does not parse function bodies. Dynamic SQL and dependencies Postgres does not record in `pg_depend` still need explicit HCL `depends_on`.
+Domain default, nullability, checks, and comments can be altered. A base-type change is detected but rejected during planning because silently dropping and recreating a domain can break columns, functions, and other dependents. PostgreSQL also does not support altering a domain collation in place.
 
-### Rename Detection
+Qualified enum, domain, and composite types—and arrays of those types—are resolved semantically. Array resolution uses the element type returned by PostgreSQL rather than leaving a typed nil object inside `ArrayType`; this is important for schemas that use qualified enum or domain arrays.
 
-`schema.RenameView` exists and Postgres can plan it, but generic diff does not infer renames.
+Enums are fully managed, including comments. Composite types can be resolved as column/function dependency types, but standalone composite-resource lifecycle support is not complete and must not be advertised as managed.
 
-Current behavior for renamed views is drop plus add.
+## Triggers
 
-Rename inference would need heuristics such as matching identical definitions across removed and added views. That is intentionally not included yet because incorrect rename detection can be worse than a conservative drop/add plan.
+Triggers remain table-owned in the schema model (`Table.Triggers`) and are top-level HCL resources for readability and cross-resource references.
 
-### Function Follow-Ups
+```hcl
+trigger "audit_insert" {
+  on      = table.users
+  timing  = "after"
+  events  = ["insert"]
+  each    = "row"
+  execute = function.audit_user
+  args    = ["users"]
+  when    = "NEW.id IS NOT NULL"
+  enabled = "replica"
+  comment = "audit inserts"
+}
+```
 
-The function implementation covers ordinary function DDL, comments, cost, rows, parallel safety, strict/security-definer flags, and local `SET` clauses.
+Inspection captures timing, events, row/statement scope, function, arguments, `WHEN`, canonical definition, comments, and non-default enabled mode. Supported HCL enabled values are `origin`/`enabled`, `replica`, `always`, and `disabled`; default origin mode is normally omitted.
 
-Still not modeled:
+PostgreSQL does not support `CREATE OR REPLACE TRIGGER`, so modifications are planned as drop and create. Enabled-mode-only changes use `ALTER TABLE ... ENABLE/DISABLE TRIGGER` and preserve a reverse statement. PostgreSQL 10 receives the legacy `EXECUTE PROCEDURE` syntax; PostgreSQL 11+ receives `EXECUTE FUNCTION`.
 
-- `LEAKPROOF`
-- `SUPPORT`
-- `TRANSFORM`
-- ownership and privileges
-- procedures
-- aggregates as managed function-like objects
+Trigger rename inference is not automatic. Explicit `schema.RenameTrigger` changes are supported.
 
-### Sequence Follow-Ups
+## Dependency ordering and destructive replacements
 
-Standalone sequence support covers ordinary sequence DDL, comments, inspection, diffing, migration planning, and HCL.
+Dependencies come from two sources:
 
-Still not modeled:
+- PostgreSQL catalogs during inspection (`pg_depend`, `pg_rewrite`, and direct trigger relations);
+- explicit HCL `depends_on` references where the database cannot expose the relationship reliably.
 
-- `OWNED BY` relationships as managed standalone sequence metadata
-- sequence ownership and privileges
-- current sequence values as migration state
-- rename inference
+The generic change sorter can only order operations it can see. For that reason, destructive modifications are expanded before sorting:
 
-### Domain Follow-Ups
+```text
+Modify function return type       -> DropFunction + AddFunction
+Modify materialized view body     -> DropMaterializedView + AddMaterializedView
+Incompatible ordinary-view change -> DropView + AddView
+```
 
-Standalone domain support covers ordinary domain DDL, comments, inspection, diffing, migration planning, HCL, and dependency ordering with tables/functions.
+This allows dependent triggers, views, materialized views, and functions to be dropped before their dependency and recreated after it. Hiding replacement SQL inside a single modify operation would defeat dependency ordering.
 
-Still not modeled:
+Catalog dependencies are linked only when both ends exist in the inspected realm and the relevant inspect mode was requested. System objects, extension internals, excluded schemas, and unsupported object types are intentionally not inserted as dangling managed references.
 
-- domain ownership and privileges
-- `OWNED BY`
-- unsafe automatic base-type rewrites
-- rename inference
+PostgreSQL does not expose every runtime dependency. Dynamic SQL and dependencies constructed inside procedural bodies may require explicit `depends_on` declarations.
 
-### Trigger Follow-Ups
+## Diff and normalization rules
 
-The first trigger implementation covers ordinary table/view triggers with timing, events, row/statement scope, function execution, arguments, `WHEN`, comments, inspection, diffing, migration planning, and HCL.
+PostgreSQL often stores an explicit value even when HCL relies on a server default. Equality functions normalize these differences before reporting drift. Current examples include:
 
-Still not modeled:
+- materialized-view access method versus `default_table_access_method`;
+- sequence defaults;
+- function cost, rows, and parallel safety;
+- schema-qualified versus equivalent local user-defined types;
+- harmless formatting differences in view and function bodies;
+- parsed materialized-view column types versus raw catalog spelling.
 
-- constraint triggers
-- deferrable and initially deferred trigger options
-- transition tables
-- `UPDATE OF column` trigger columns
-- trigger enable/disable migration planning for replica/always/disabled modes
-- ownership and privileges
+Normalization must be semantic and narrowly scoped. It must not erase distinctions that affect PostgreSQL behavior, such as `NOT VALID`, trigger enabled state, view security options, materialized-view population state, or BRIN storage parameters.
+
+## Migration reversibility
+
+Planner output includes reverse SQL when the previous state can be reconstructed safely. Examples include comments, trigger state, ordinary object creation, and most option changes.
+
+Some operations are intentionally irreversible or only partially reversible:
+
+- validating a constraint cannot be undone as an inverse validation operation;
+- dropping data-bearing tables, columns, sequences, or materialized views cannot restore runtime data;
+- destructive object replacement can restore the previous definition but not necessarily runtime state or concurrent activity;
+- schema drops use `CASCADE`, so external or uninspected dependents may be affected.
+
+Callers should treat a syntactically present reverse statement as a schema reversal, not a transactional guarantee about data, locks, permissions, or side effects.
+
+## Explicit limitations
+
+The driver intentionally fails or stays conservative where it cannot preserve semantics. Current limitations include:
+
+- PostgreSQL procedures and aggregates are not managed as functions.
+- SQL-standard function bodies on PostgreSQL 14+ are detected but not representable.
+- Function options such as `LEAKPROOF`, `SUPPORT`, and `TRANSFORM` are not modeled.
+- Constraint triggers, transition tables, `UPDATE OF` column lists, and deferrability options are not modeled.
+- Materialized-view refresh execution and refresh policy are not schema state.
+- Ownership, grants, and privileges are not modeled for the objects described here.
+- Standalone composite-type lifecycle management is incomplete.
+- Automatic rename inference is intentionally absent for most objects.
+- Unsafe domain base-type rewrites are rejected.
+- Dynamic SQL dependencies cannot always be inferred.
+- Aggregates, policies, extensions, and event triggers in HCL are explicitly rejected by this package rather than silently ignored.
+
+When extending support, prefer a clear unsupported error over accepting syntax that will be dropped during inspection, marshaling, diffing, or migration.
+
+## HCL round-trip contract
+
+For every managed attribute, both directions must exist:
+
+```text
+HCL -> schema object -> migration SQL
+database -> inspection -> schema object -> HCL
+```
+
+References must resolve to the actual object in the realm, including schema-qualified references and arrays of user-defined types. Defaults should be omitted only when omission is semantically equivalent on the connected PostgreSQL version.
+
+An HCL round-trip test should verify more than successful parsing. It should assert that:
+
+1. the decoded object has the expected concrete type and attributes;
+2. marshaling emits the attribute again;
+3. re-evaluation preserves references and object identity;
+4. diffing the two semantic states is empty.
+
+## Verification status
+
+The current implementation has two complementary layers of verification: in-process package checks and live PostgreSQL round trips.
+
+### Package-level checks
+
+The PostgreSQL unit suite covers catalog query selection, scan behavior, schema conversion, diff classification, SQL planning, reverse SQL, and HCL round trips.
+
+```sh
+go test ./sql/postgres
+go test -race ./sql/postgres
+go vet ./sql/postgres
+```
+
+Related schema and SQL utility packages are also exercised because the PostgreSQL driver relies on their generic inspection modes, dependency sorter, and diff machinery.
+
+```sh
+go test ./sql/schema ./sql/internal/sqlx ./sql/internal/specutil ./sql/postgres
+go test ./sql/...
+```
+
+### Live PostgreSQL matrix
+
+Live Docker-backed verification has been run against PostgreSQL 10 through 18.
+
+| Coverage | Verified versions |
+| --- | --- |
+| Driver open and compatibility paths | 10–18 |
+| `NOT VALID` constraint lifecycle | 10–18 |
+| Function create/inspect round trip | 10–18 |
+| Core integration suite | 16, 17, 18 |
+| Materialized-view round trip | 10, 12, 15, 18 |
+| Trigger round trip | 10, 12, 15, 18 |
+| Virtual generated columns | 18 |
+
+The integration compose configuration includes PostgreSQL 16, 17, and 18 services in addition to the older-version coverage. Focused round-trip tests live in `internal/integration/postgres_test.go`:
+
+- `TestPostgres_NotValidConstraints`
+- `TestPostgres_VirtualGeneratedColumn`
+- `TestPostgres_FunctionRoundTrip`
+- `TestPostgres_MaterializedViewRoundTrip`
+- `TestPostgres_TriggerRoundTrip`
+
+Live tests are the strongest evidence for catalog compatibility, but they do not prove every production condition. Permissions, large catalogs, lock contention, concurrent DDL, unusual extensions, locale/collation combinations, and failure during multi-statement plans still require scenario-specific validation.
+
+## Maintainer checklist
+
+Before changing or adding a PostgreSQL feature, answer these questions in order:
+
+1. Which PostgreSQL versions expose the catalog fields and accept the SQL?
+2. Is there already a model, attribute, query helper, or analogous object pattern in this package?
+3. Can inspection distinguish an omitted default from meaningful state?
+4. Can HCL express and reproduce the state without loss?
+5. Does diffing compare semantics rather than formatting?
+6. Is the change in-place, or must it become drop and add before dependency sorting?
+7. What is the reverse SQL, and is it genuinely reversible?
+8. What happens to dependents, comments, enabled/populated state, and physical options?
+9. Does an unsupported case fail explicitly rather than disappear silently?
+10. Is there a unit test, HCL round trip, planner assertion, and live version test where practical?
+
+The safest implementation pattern is to follow an established lifecycle end to end. Local one-off fixes in only the inspector, codec, differ, or planner usually create drift elsewhere.
+
+## Confidence boundary
+
+The driver now has strong evidence for the implemented PostgreSQL 10–18 catalog and DDL paths described above. Confidence is highest for deterministic schema round trips covered by unit and live tests, and lower for operational behavior that depends on production permissions, workload, locks, external dependents, or extension-defined objects.
+
+This document should be updated in the same change whenever support, a version gate, an HCL contract, or a known limitation changes.
